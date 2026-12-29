@@ -83,6 +83,7 @@ winrt-Windows.Devices.Geolocation>=3.2,<5; sys_platform == "win32"
 # screen_agent (to aim without a model call), the WhatsApp pair, and
 # game_updater (Steam's install dialog).
 pywinauto;  sys_platform == "win32"
+uiautomation==2.0.29; sys_platform == "win32"  # Desktop Pilot UIA cache
 
 # ── Documents, media & hardware readouts ──────────────────────────────────────
 # Also try/except-guarded at the point of use. They are declared because a

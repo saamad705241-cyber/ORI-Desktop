@@ -13,6 +13,12 @@ The installer bundles the Python runtime and the application packages collected 
 
 Get your AI connection key from the provider's official setup page. ORI stores it in `%LOCALAPPDATA%\ORI\config\api_keys.json`, not in the program installation folder.
 
+## Desktop Pilot preview
+
+Focus Windows Calculator in Standard mode and say **“ORI, Pilot mode, calculate 12 plus 30.”** Review the task in the Pilot panel. The local Calculator path reads the display to check the result. For other apps, Pilot asks before sharing visible labels with Gemini and before each supported action. **Stop** or **Esc** ends the run. In local text mode try `pilot: 12 + 30`.
+
+See [Desktop Pilot setup, privacy and Windows QA](docs/DESKTOP_PILOT.md) for supported controls and the separate 3.6.7 staging command.
+
 ## Current integrated capabilities
 
 - Gemini Live voice conversation with microphone/speaker audio and 64-band spectrum.

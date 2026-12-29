@@ -41,6 +41,7 @@ python -m PyInstaller --noconfirm --clean --onedir --windowed `
   --collect-all pyperclip `
   --collect-all pycaw `
   --collect-all comtypes `
+  --collect-all uiautomation `
   --collect-all mss `
   --collect-all wmi `
   --collect-all win32com `
@@ -78,6 +79,9 @@ foreach ($asset in @("dashboard\static\app.html", "dashboard\static\login.html",
   if (!(Test-Path (Join-Path "dist\ORI" $asset))) {
     throw "Build is missing required Phone Remote asset: $asset"
   }
+}
+foreach ($file in @("actions\desktop_pilot.py", "core\pilot.py", "core\pilot_windows.py", "core\pilot_panel.py", "core\licenses\OpenUltron-LICENSE.txt", "core\licenses\OpenUltron-NOTICE.txt")) {
+  if (!(Test-Path (Join-Path "dist\ORI" $file))) { throw "Missing Desktop Pilot component: $file" }
 }
 if (!(Test-Path "dist\ORI\config")) { throw "Packaged UI asset directory is missing." }
 foreach ($helper in @("core\install_update.ps1", "core\update_assistant.ps1", "core\uninstall_launcher.ps1", "core\app_updater.py", "core\app_paths.py")) {

@@ -1274,6 +1274,10 @@ class JarvisLive:
             active.add("browser")
         if any(k in lowered for k in ("file", "document", "pdf", "spreadsheet", "presentation")):
             active.add("files")
+        if lowered == "desktop_pilot":
+            active.update({"screen", "mouse"})
+            if args.get("literal"):
+                active.add("keyboard")
         if lowered == "computer_control":
             action = str(args.get("action", "")).lower()
             if action in {"type", "smart_type", "hotkey", "press", "clear_field", "paste"}:
@@ -1290,7 +1294,8 @@ class JarvisLive:
         name = fc.name
         args = dict(fc.args or {})
 
-        print(f"[ORI] 🔧 {name}  {args}")
+        safe_args = "[private]" if name == "desktop_pilot" else args
+        print(f"[ORI] 🔧 {name}  {safe_args}")
         access = self._tool_access_indicators(name, args)
         for indicator in access:
             self.ui.set_access_indicator(indicator, True)
@@ -1479,7 +1484,8 @@ class JarvisLive:
         for indicator in access:
             self.ui.set_access_indicator(indicator, False)
         self.ui.set_state("THINKING")
-        print(f"[ORI] 📤 {name} → {str(result)[:80]}")
+        preview = "[private]" if name == "desktop_pilot" else str(result)[:80]
+        print(f"[ORI] 📤 {name} → {preview}")
 
         # A tool that declared itself NON_BLOCKING also says when its answer may
         # re-enter the conversation. Without this the model finishes whatever it
@@ -1890,7 +1896,15 @@ class JarvisLive:
 
                     if response.tool_call:
                         fn_responses = []
-                        for fc in response.tool_call.function_calls:
+                        calls = response.tool_call.function_calls
+                        mixed_pilot = len(calls) > 1 and any(c.name == "desktop_pilot" for c in calls)
+                        for fc in calls:
+                            if mixed_pilot:
+                                fn_responses.append(types.FunctionResponse(
+                                    id=fc.id, name=fc.name,
+                                    response={"result": "No action taken. Request Pilot alone in its own turn."},
+                                ))
+                                continue
                             print(f"[ORI] 📞 {fc.name}")
                             fr = await self._execute_tool(fc)
                             fn_responses.append(fr)
@@ -2789,6 +2803,9 @@ def main():
     install_crash_diagnostics(APP_DATA_DIR / "logs")
     _ensure_first_run_config()
     ui = JarvisUI()  # The central HUD is a waveform-only audio signal display.
+    if sys.platform == "win32":
+        from core.pilot_panel import PilotPanel
+        ui.pilot_panel = PilotPanel()
 
     def runner():
         ui.wait_for_api_key()

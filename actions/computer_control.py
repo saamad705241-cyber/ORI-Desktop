@@ -22,6 +22,7 @@ except ImportError:
     # Existing installs remain safe: Unicode falls back to a single paste batch.
     _unicode_regex = None
 
+pyautogui = None  # Keep the optional dependency accessible in headless builds.
 try:
     import pyautogui
     pyautogui.FAILSAFE = True

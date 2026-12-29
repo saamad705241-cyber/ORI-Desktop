@@ -3,8 +3,8 @@
 This runtime talks to Ollama or an OpenAI-compatible local server through
 core.llm_client. It intentionally does not import or initialise a cloud model.
 The local path accepts typed messages and speaks replies with the operating
-system's installed voice. Microphone input, wake word, and desktop-control tools
-remain in the separate cloud runtime in main.py for this preview.
+system's installed voice. An explicit pilot: prefix routes locally to Windows Pilot with Ollama.
+Ordinary local model responses have no access to desktop tools.
 """
 from __future__ import annotations
 
@@ -55,6 +55,9 @@ class LocalAssistantRuntime:
         # "tts_enabled": false to config/api_keys.json.
         self._speech_enabled = bool(self._config.get("tts_enabled", True))
         self.ui.on_text_command = self.handle_text
+        if getattr(self.ui, "pilot_panel", None) is not None:
+            from actions.computer_control import request_cancel_current_action
+            self.ui.on_interrupt = request_cancel_current_action
 
     def start(self) -> None:
         """Announce the active mode without making a model/network call."""
@@ -85,6 +88,19 @@ class LocalAssistantRuntime:
     def _answer(self, text: str) -> None:
         try:
             self.ui.set_state("THINKING")
+            if text.casefold().startswith("pilot:"):
+                from actions.computer_control import clear_cancel_request
+                from actions.desktop_pilot import run_pilot
+                clear_cancel_request()
+                self.ui.set_access_indicator("screen", True)
+                self.ui.set_access_indicator("mouse", True)
+                try:
+                    result = run_pilot({"goal": text[6:].strip()}, self.ui, local=True)
+                finally:
+                    self.ui.set_access_indicator("screen", False)
+                    self.ui.set_access_indicator("mouse", False)
+                self.ui.show_content("ORI · DESKTOP PILOT", result)
+                return
             self._ensure_backend()
             messages = [{"role": "system", "content": _SYSTEM_PROMPT}]
             messages.extend(self._history[-_MAX_HISTORY_MESSAGES:])
