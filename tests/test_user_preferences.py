@@ -42,6 +42,12 @@ class UserProfilePreferenceTests(unittest.TestCase):
                 cfg.save_metrics_display_mode("invalid")
                 self.assertEqual(cfg.get_metrics_display_mode(), "both")
 
+    def test_voice_barge_in_defaults_off_but_keeps_explicit_user_choice(self):
+        with patch.object(cfg, "load_api_keys", return_value={}):
+            self.assertFalse(cfg.get_voice_interrupt_enabled())
+        with patch.object(cfg, "load_api_keys", return_value={"voice_interrupt_enabled": True}):
+            self.assertTrue(cfg.get_voice_interrupt_enabled())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -205,3 +205,135 @@ def _read_psutil() -> dict[str, Any] | None:
 def get_cpu_temperature() -> dict[str, Any] | None:
     """Return a verified CPU thermal reading, or None when no CPU sensor exists."""
     return _read_lhm_http() or _read_legacy_wmi() or _read_psutil()
+
+
+# NVIDIA NVML stays initialized for the life of the process once available.
+_nvml_temperature_module = None
+_nvml_temperature_handle = None
+_nvml_temperature_checked = False
+
+
+def parse_lhm_gpu_temperature(payload: Any) -> dict[str, Any] | None:
+    """Find a verified GPU temperature in LibreHardwareMonitor's JSON tree."""
+    candidates: list[tuple[int, float, str]] = []
+
+    def walk(node: Any, parents: list[str]) -> None:
+        if isinstance(node, list):
+            for child in node:
+                walk(child, parents)
+            return
+        if not isinstance(node, dict):
+            return
+        label = str(
+            node.get("Text") or node.get("text") or node.get("Name")
+            or node.get("name") or ""
+        ).strip()
+        identifier = str(node.get("id") or node.get("Identifier") or "")
+        path_parts = parents + [label, identifier]
+        context = " ".join(path_parts).casefold()
+        sensor_type = str(
+            node.get("Type") or node.get("type")
+            or node.get("SensorType") or node.get("sensor_type") or ""
+        ).casefold()
+        gpu_context = any(token in context for token in (
+            "gpu", "nvidia", "geforce", "graphics card", "radeon",
+        ))
+        cpu_context = _has_cpu_hint(path_parts)
+        if "temperature" in sensor_type and gpu_context and not cpu_context:
+            value = _number(node.get("RawValue"))
+            if value is None:
+                value = _number(node.get("Value"))
+            if value is not None:
+                priority = 100 if "core" in label.casefold() else 70
+                candidates.append((priority, value, label or "GPU temperature"))
+        for key in ("Children", "children"):
+            children = node.get(key)
+            if isinstance(children, (dict, list)):
+                walk(children, path_parts)
+
+    walk(payload, [])
+    if not candidates:
+        return None
+    _priority, value, name = max(candidates, key=lambda item: (item[0], item[1]))
+    return {
+        "temperature_c": value,
+        "sensor": name,
+        "provider": "LibreHardwareMonitor GPU",
+    }
+
+
+def _read_lhm_gpu_http() -> dict[str, Any] | None:
+    request = urllib.request.Request(
+        LHM_DATA_URL,
+        headers={"Accept": "application/json", "User-Agent": "ORI-Desktop/3.6.2"},
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
+            payload = json.loads(response.read(2_000_000).decode("utf-8"))
+        return parse_lhm_gpu_temperature(payload)
+    except Exception:
+        return None
+
+
+def _read_nvidia_nvml_gpu_temperature() -> dict[str, Any] | None:
+    """Read the primary NVIDIA GPU temperature through the NVML API."""
+    global _nvml_temperature_module, _nvml_temperature_handle, _nvml_temperature_checked
+    try:
+        if not _nvml_temperature_checked:
+            _nvml_temperature_checked = True
+            import pynvml  # type: ignore
+            pynvml.nvmlInit()
+            _nvml_temperature_module = pynvml
+            _nvml_temperature_handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+        module = _nvml_temperature_module
+        handle = _nvml_temperature_handle
+        if module is None or handle is None:
+            return None
+        value = _number(module.nvmlDeviceGetTemperature(handle, module.NVML_TEMPERATURE_GPU))
+        if value is None:
+            return None
+        return {
+            "temperature_c": value,
+            "sensor": "GPU Core",
+            "provider": "NVIDIA NVML GPU",
+        }
+    except Exception:
+        _nvml_temperature_module = None
+        _nvml_temperature_handle = None
+        return None
+
+
+def _read_lhm_payload() -> Any | None:
+    request = urllib.request.Request(
+        LHM_DATA_URL,
+        headers={"Accept": "application/json", "User-Agent": "ORI-Desktop/3.6.2"},
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
+            return json.loads(response.read(2_000_000).decode("utf-8"))
+    except Exception:
+        return None
+
+
+def get_system_temperature() -> dict[str, Any] | None:
+    """Return a real CPU temperature first, falling back to a supported GPU sensor.
+
+    Read LibreHardwareMonitor's tree only once, then try the sensor-specific
+    compatibility sources. The UI never substitutes a guessed motherboard or
+    ambient reading for a CPU/GPU temperature.
+    """
+    payload = _read_lhm_payload()
+    if payload is not None:
+        cpu = parse_lhm_cpu_temperature(payload)
+        if cpu is not None:
+            return cpu
+        gpu = parse_lhm_gpu_temperature(payload)
+        if gpu is not None:
+            return gpu
+    return (
+        _read_legacy_wmi()
+        or _read_psutil()
+        or _read_nvidia_nvml_gpu_temperature()
+    )

@@ -42,11 +42,11 @@ class VideoPlayerTests(unittest.TestCase):
                 player=player,
             )
 
-            self.assertEqual(out, "Playing song.mp4 on the display, muted. Qt playback was confirmed.")
+            self.assertEqual(out, "Playing song.mp4 with sound on. Qt playback was confirmed.")
             self.assertEqual(player.stopped, 1)
             self.assertEqual(len(player.shown), 1)
             self.assertEqual(player.shown[0]["source"], str(clip))
-            self.assertTrue(player.shown[0]["muted"])
+            self.assertFalse(player.shown[0]["muted"])
 
     def test_direct_url_replaces_current_video_before_playing(self):
         player = _MockPlayer(playing=True)
@@ -56,10 +56,11 @@ class VideoPlayerTests(unittest.TestCase):
             player=player,
         )
 
-        self.assertEqual(out, "Playing that on the display, muted. Qt playback was confirmed.")
+        self.assertEqual(out, "Playing that with sound on. Qt playback was confirmed.")
         self.assertEqual(player.stopped, 1)
         self.assertEqual(len(player.shown), 1)
         self.assertEqual(player.shown[0]["source"], "https://example.com/test.mp4")
+        self.assertFalse(player.shown[0]["muted"])
 
 
     def test_video_selector_prefers_full_hd_but_caps_normal_selection_at_1080p(self):

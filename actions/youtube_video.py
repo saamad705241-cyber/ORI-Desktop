@@ -2,22 +2,20 @@
 import json
 import re
 import sys
-import time
 import subprocess
-import shutil
 from pathlib import Path
 from datetime import datetime
 from urllib.parse import quote_plus
 
 try:
-    import pyautogui
+    import pyautogui  # noqa: F401  # availability probe
     _PYAUTOGUI = True
 except Exception:
     # Optional desktop automation may fail in headless environments even if installed.
     _PYAUTOGUI = False
 
 try:
-    import numpy as np
+    import numpy as np  # noqa: F401  # availability probe
     _NUMPY = True
 except ImportError:
     _NUMPY = False
@@ -34,7 +32,7 @@ try:
 except ImportError:
     _TRANSCRIPT_OK = False
 
-from config import get_os, is_windows, is_mac, is_linux
+from config import is_windows, is_mac, is_linux
 
 
 def _get_base_dir() -> Path:
@@ -283,30 +281,18 @@ def _scrape_trending(region: str = "TR", max_results: int = 8) -> list[dict]:
         return []
 
 def _handle_play(parameters: dict, player) -> str:
-    query = parameters.get("query", "").strip()
+    """Compatibility route: requested playback always uses ORI's managed media player."""
+    query = str(parameters.get("query", "") or "").strip()
     if not query:
-        return "Please tell me what you'd like to watch, sir."
-
-    if player:
-        player.write_log(f"[YouTube] Searching: {query}")
-
-    print(f"[YouTube] 🔍 Scraping first non-Shorts video for: {query}")
-
-    video_url = _scrape_first_video_url(query)
-
-    if video_url:
-        print(f"[YouTube] ▶️ Opening: {video_url}")
-        _open_url(video_url)
-        return f"Playing: {query}"
-
-    print(f"[YouTube] ⚠️ Scrape failed, opening filtered search page")
-    fallback_url = (
-        f"https://www.youtube.com/results"
-        f"?search_query={quote_plus(query)}"
-        f"&sp={_YT_VIDEO_FILTER}"
-    )
-    _open_url(fallback_url)
-    return f"Opened YouTube search for: {query} (manual selection required)"
+        return "Please tell me what song or video you'd like to play."
+    if player is not None and callable(getattr(player, "write_log", None)):
+        player.write_log(f"[Media] Opening requested playback: {query}")
+    try:
+        from actions.video_player import video_player
+        result = video_player({"action": "play", "source": query}, player=player)
+        return str(result or "Media playback request did not return a confirmation.")
+    except Exception as exc:
+        return f"Media playback could not be started: {type(exc).__name__}: {exc}"
 
 
 def _handle_summarize(parameters: dict, player, speak) -> str:
@@ -452,13 +438,19 @@ def youtube_video(
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────
 TOOL = {
     "name": "youtube_video",
-    "description": "Controls YouTube. Use for: playing videos, summarizing a video's content, getting video info, or showing trending videos.",
+    "description": (
+        "Use only for summarizing a YouTube video's content, getting video information, "
+        "or showing trending videos. Do NOT use this tool to play music, songs or videos: "
+        "its play action only opens a browser page and does not manage ORI's media audio. "
+        "For any actual playback request, use video_player so sound starts on and ORI "
+        "can manage buffering, mute state and microphone handoff."
+    ),
     "parameters": {
         "type": "OBJECT",
         "properties": {
             "action": {
                 "type": "STRING",
-                "description": "play | summarize | get_info | trending (default: play)"
+                "description": "play (compatibility alias to video_player) | summarize | get_info | trending"
             },
             "query": {
                 "type": "STRING",

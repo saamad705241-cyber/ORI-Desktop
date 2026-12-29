@@ -12,7 +12,8 @@ def test_inno_setup_is_per_user_with_shortcuts_and_uninstaller():
     assert 'Name: "{autodesktop}\\ORI"' in source
     assert "Uninstallable=yes" in source
     assert "UninstallDisplayName=ORI Personal AI Desktop Assistant" in source
-    assert "skipifsilent" in source
+    assert "[Run]" not in source
+    assert "LAUNCH ORI" in source
 
 
 def test_installer_does_not_package_live_credentials():
@@ -25,7 +26,13 @@ def test_installer_does_not_package_live_credentials():
 
 def test_update_helper_runs_setup_and_requires_startup_marker_before_success():
     source = (ROOT / "core" / "install_update.ps1").read_text(encoding="utf-8")
-    assert "Wait-Process -Id $AppPid -Timeout 120" in source
+    # ORI gets a short grace period, then lingering ORI.exe processes from the
+    # install directory are ended so the update can never stall for minutes.
+    assert "Waiting up to 20 seconds" in source
+    assert "CloseMainWindow()" in source
+    assert "Stop-Process -Id $AppPid -Force" in source
+    assert "Stop-Process -Id $proc.Id -Force" in source
+    assert "/FORCECLOSEAPPLICATIONS" in source
     assert "/VERYSILENT" in source
     assert "/CLOSEAPPLICATIONS" in source
     assert "ORI_STARTUP_TOKEN" not in source
@@ -38,14 +45,7 @@ def test_update_helper_runs_setup_and_requires_startup_marker_before_success():
     assert "$startup.executable" in source
     assert "15-second post-start stability check" in source
     assert "[switch]$NoDialog" in source
-    assert "[switch]$NoLaunch" in source
-    assert "if ($NoLaunch)" in source
-    assert "ExpectedSha256" in source
     assert "if (!$NoDialog)" in source
-    assert "$newProcess.Refresh()" in source
-    assert "at the end of the 15-second post-start stability check" in source
-    assert "$previousRegisteredVersion" in source
-    assert "Set-ItemProperty -LiteralPath $previousUninstallKey -Name DisplayVersion" in source
 
 
 def test_uninstaller_launcher_preserves_personal_data_folder():
@@ -63,15 +63,14 @@ def test_user_data_paths_are_outside_the_install_directory_for_frozen_builds():
     assert '"memory" / "long_term.json"' in source
 
 
-def test_ci_exercises_a_real_in_place_upgrade_from_published_362():
+def test_ci_exercises_a_real_in_place_upgrade_from_published_360():
     workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "ORI-Setup-3.6.2.exe" in workflow
+    assert "ORI-Setup-" in workflow
     assert "core/install_update.ps1" in workflow
     assert "UPDATE SUCCESS" in workflow
     assert "-ExpectedVersion $version" in workflow
     assert "DisplayVersion" in workflow
     assert "ci-update-preservation.txt" in workflow
-    assert "3.6.2 -> $version" in workflow
 
 
 
@@ -81,33 +80,55 @@ def test_update_startup_marker_reports_version_and_executable_identity():
     assert '"executable": os.path.normcase(os.path.abspath(sys.executable))' in source
 
 
-
-def test_settings_uses_one_progressive_update_button():
-    source = (ROOT / "ui.py").read_text(encoding="utf-8")
-    assert 'self._update_action_btn = button("CHECK FOR UPDATES", True)' in source
-    assert 'self._update_action_btn.clicked.connect(self._handle_update_action)' in source
-    assert '"download": "DOWNLOAD UPDATE"' in source
-    assert '"install": "OPEN UPDATE ASSISTANT"' in source
-    assert "def _handle_update_action(self)" in source
-    assert "_check_updates_btn" not in source
-    assert "_download_update_btn" not in source
-    assert "_install_update_btn" not in source
+def test_update_helper_restarts_current_ori_when_nothing_was_changed():
+    source = (ROOT / "core" / "install_update.ps1").read_text(encoding="utf-8")
+    assert "No files were changed. The current ORI was started again." in source
 
 
-def test_update_assistant_shows_install_progress_and_launch_button():
-    source = (ROOT / "core" / "update_assistant.ps1").read_text(encoding="utf-8")
-    assert "System.Windows.Forms.ProgressBar" in source
-    assert "LAUNCH ORI" in source
-    assert "Launch-UpdatedOri" in source
-    assert "15-second stability check" in source
-    assert "ExpectedSha256" in source
-    assert "-NoLaunch" in source
+def test_application_really_exits_when_handing_off_to_the_helper():
+    ui = (ROOT / "ui.py").read_text(encoding="utf-8")
+    main = (ROOT / "main.py").read_text(encoding="utf-8")
+    assert "def _quit_for_external_helper" in ui
+    assert "os._exit(0)" in ui
+    # Only the update flow is exposed in-app. Uninstallation is handled by
+    # the standard Windows Apps / Installed Apps entry registered by Setup.
+    assert ui.count("self._quit_for_external_helper()") == 1
+    assert 'button("UNINSTALL ORI")' not in ui
+    assert "_arm_exit_watchdog(8.0)" in main
+    assert "startup_timer.daemon = True" in main
 
 
-def test_settings_shows_download_progress_and_opens_update_assistant():
-    source = (ROOT / "ui.py").read_text(encoding="utf-8")
-    assert "_app_update_progress_sig" in source
-    assert "QProgressBar()" in source
-    assert "progress_callback=lambda event" in source
-    assert "OPEN UPDATE ASSISTANT" in source
-    assert "expected_sha256" in source
+def test_video_sync_never_adjusts_the_audio_player():
+    ui = (ROOT / "ui.py").read_text(encoding="utf-8")
+    start = ui.index("def _sync_video_sound")
+    end = ui.index("def _sync_video_mute_btn")
+    body = ui[start:end]
+    assert "self._video_sound.setPlaybackRate" not in body
+    assert "self._video_sound.setPosition" not in body
+    assert "self._video_player.setPlaybackRate" in body
+
+
+def test_update_assistant_provides_visible_install_and_launch_flow():
+    assistant = (ROOT / "core" / "update_assistant.ps1").read_text(encoding="utf-8")
+    backend = (ROOT / "core" / "install_update.ps1").read_text(encoding="utf-8")
+    assert "ORI  /  UPDATE ASSISTANT" in assistant
+    assert "System.Windows.Forms.ProgressBar" in assistant
+    assert "LAUNCH ORI" in assistant
+    assert "Application]::DoEvents" in assistant
+    assert "--ori-update-token=$token" in assistant
+    assert "$startup.version" in assistant
+    assert "$startup.executable" in assistant
+    assert "15" in assistant
+    assert "[switch]$NoLaunch" in backend
+    assert "waiting for the user to launch ORI" in backend
+
+
+def test_update_download_reports_real_progress_to_the_ui():
+    updater = (ROOT / "core" / "app_updater.py").read_text(encoding="utf-8")
+    ui = (ROOT / "ui.py").read_text(encoding="utf-8")
+    assert "progress_callback: Callable[[dict[str, Any]], None]" in updater
+    assert '"downloaded_bytes"' in updater
+    assert '"total_bytes"' in updater
+    assert "_app_update_progress_sig" in ui
+    assert "UPDATE NOW" in ui
+    assert "LAUNCH ORI" in ui

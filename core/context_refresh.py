@@ -224,8 +224,8 @@ class ContextRefreshService:
             )
             return True
 
-        except Exception as exc:
-            log.exception("[ContextRefresh] Unhandled error during refresh: %s", exc)
+        except Exception:
+            log.exception("[ContextRefresh] Unhandled error during refresh")
             return False
         finally:
             with self._lock:

@@ -1143,6 +1143,31 @@ class DashboardServer:
             return name or "upload"
 
         if _UPLOAD_OK:
+            async def _write_upload(dest: Path, upload, max_bytes: int) -> int:
+                """Stream an upload to disk without blocking the event loop."""
+                size = 0
+                try:
+                    with dest.open("wb") as fout:
+                        while True:
+                            chunk = await upload.read(65536)
+                            if not chunk:
+                                break
+                            size += len(chunk)
+                            if size > max_bytes:
+                                raise ValueError(
+                                    f"File too large (max {MAX_UPLOAD_MB} MB)"
+                                )
+                            # A 500 MB upload is hundreds of blocking writes;
+                            # keep each one off the asyncio thread.
+                            await asyncio.to_thread(fout.write, chunk)
+                except Exception:
+                    try:
+                        dest.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
+                return size
+
             @app.post("/api/upload")
             async def upload_file(req: Request, file: UploadFile = FastAPIFile(...)):
                 if not _auth(req):
@@ -1157,29 +1182,13 @@ class DashboardServer:
                     dest = self._uploads_dir / f"{stem}_{counter}{suffix}"
                     counter += 1
 
-                size = 0
                 max_bytes = MAX_UPLOAD_MB * 1024 * 1024
                 try:
-                    with open(dest, "wb") as fout:
-                        while True:
-                            chunk = await file.read(65536)
-                            if not chunk:
-                                break
-                            size += len(chunk)
-                            if size > max_bytes:
-                                fout.close()
-                                dest.unlink(missing_ok=True)
-                                self._notify_access("files", False)
-                                return JSONResponse(
-                                    {"error": f"File too large (max {MAX_UPLOAD_MB} MB)"},
-                                    status_code=413,
-                                )
-                            fout.write(chunk)
+                    size = await _write_upload(dest, file, max_bytes)
+                except ValueError as exc:
+                    self._notify_access("files", False)
+                    return JSONResponse({"error": str(exc)}, status_code=413)
                 except Exception as exc:
-                    try:
-                        dest.unlink(missing_ok=True)
-                    except Exception:
-                        pass
                     self._notify_access("files", False)
                     return JSONResponse({"error": str(exc)}, status_code=500)
 

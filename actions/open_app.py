@@ -15,6 +15,8 @@ _APP_ALIASES: dict[str, dict[str, str]] = {
 
     "chrome":             {"Windows": "chrome",                  "Darwin": "Google Chrome",        "Linux": "google-chrome"},
     "google chrome":      {"Windows": "chrome",                  "Darwin": "Google Chrome",        "Linux": "google-chrome"},
+    "chatgpt":             {"Windows": "https://chatgpt.com",        "Darwin": "https://chatgpt.com",  "Linux": "https://chatgpt.com"},
+    "chat gpt":           {"Windows": "https://chatgpt.com",        "Darwin": "https://chatgpt.com",  "Linux": "https://chatgpt.com"},
     "firefox":            {"Windows": "firefox",                 "Darwin": "Firefox",              "Linux": "firefox"},
     "edge":               {"Windows": "msedge",                  "Darwin": "Microsoft Edge",       "Linux": "microsoft-edge"},
     "brave":              {"Windows": "brave",                   "Darwin": "Brave Browser",        "Linux": "brave-browser"},
@@ -187,7 +189,64 @@ def _wait_for_windows_app(app_name: str, timeout: float = 5.0) -> bool:
         time.sleep(0.2)
 
 
+def _windows_chrome_executable() -> str | None:
+    """Find Chrome from common Windows install paths and the App Paths registry."""
+    import os
+    from pathlib import Path
+
+    candidates = [
+        Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
+        / "Google" / "Chrome" / "Application" / "chrome.exe",
+        Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"))
+        / "Google" / "Chrome" / "Application" / "chrome.exe",
+        Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+        / "Google" / "Chrome" / "Application" / "chrome.exe",
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    try:
+        import winreg
+        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+                try:
+                    key = winreg.OpenKey(
+                        hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe",
+                        0, winreg.KEY_READ | view,
+                    )
+                    with key:
+                        value, _kind = winreg.QueryValueEx(key, "")
+                    if value and Path(value).is_file():
+                        return str(value)
+                except OSError:
+                    continue
+    except Exception:
+        pass
+    return None
+
+
 def _launch_windows(app_name: str) -> bool:
+    if app_name.lower().startswith(("https://", "http://")):
+        try:
+            import os
+            os.startfile(app_name)
+            return True
+        except Exception as exc:
+            print(f"[open_app] URL launch failed: {exc}")
+            return False
+
+    if app_name.lower() in {"chrome", "chrome.exe", "google chrome"}:
+        chrome = _windows_chrome_executable()
+        if chrome:
+            try:
+                subprocess.Popen(
+                    [chrome], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                )
+                if _wait_for_windows_app("chrome.exe", timeout=12.0):
+                    return True
+            except Exception as exc:
+                print(f"[open_app] Chrome path launch failed: {exc}")
+
     executable = shutil.which(app_name) or shutil.which(app_name.split(".")[0])
     if executable:
         try:
@@ -384,13 +443,20 @@ def open_app(
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────
 TOOL = {
     "name": "open_app",
-    "description": "Opens any application on the computer. Use this whenever the user asks to open, launch, or start any app, website, or program. Always call this tool — never just say you opened it.",
+    "description": (
+        "Opens an application, website or program on the computer. Always call this "
+        "tool when asked to open or launch something, then report only the verified "
+        "result. Use app_name='Chrome' to launch installed Google Chrome (searched "
+        "by common Windows install paths and App Paths registry), and "
+        "app_name='ChatGPT' to open https://chatgpt.com in the default browser. "
+        "Do not interpret vague 'chat' as an app unless context clearly means ChatGPT."
+    ),
     "parameters": {
         "type": "OBJECT",
         "properties": {
             "app_name": {
                 "type": "STRING",
-                "description": "Exact name of the application (e.g. 'WhatsApp', 'Chrome', 'Spotify')"
+                "description": "Application or website to open, e.g. 'Chrome', 'ChatGPT', 'WhatsApp' or 'Spotify'. Use 'ChatGPT' for https://chatgpt.com."
             }
         },
         "required": [

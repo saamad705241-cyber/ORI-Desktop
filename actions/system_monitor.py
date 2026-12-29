@@ -8,7 +8,7 @@ import time
 
 import psutil
 
-from core.hardware_sensors import get_cpu_temperature
+from core.hardware_sensors import get_system_temperature
 
 _OS = platform.system()  # "Windows" | "Darwin" | "Linux"
 
@@ -87,7 +87,7 @@ def _get_gpu_usage() -> float:
 def _get_cpu_temp() -> float:
     """Return the same validated CPU sensor reading shown in ORI's HUD."""
     try:
-        reading = get_cpu_temperature()
+        reading = get_system_temperature()
         value = float(reading.get("temperature_c")) if reading else -1.0
         return value if 0.0 < value < 125.0 else -1.0
     except Exception:
@@ -168,7 +168,7 @@ class SystemMonitor:
 
         if temp > 0 and temp >= self.thresholds["temp"] and self._can_alert("temp"):
             alerts.append(
-                f"[SYSTEM_ALERT] CPU temperature is {temp:.0f}°C — above the safe limit. "
+                f"[SYSTEM_ALERT] System temperature is {temp:.0f}°C — above the safe limit. "
                 "Warn the user in their language and advise reducing system load "
                 "or checking cooling."
             )

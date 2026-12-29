@@ -19,10 +19,8 @@ an honest approximation, not a live desktop blur.
 from __future__ import annotations
 
 import math
-import random
 import time
 from collections import deque
-from pathlib import Path
 
 import numpy as np
 from PyQt6.QtCore import QLineF, QPointF, QRectF, Qt, QTimer, pyqtSignal

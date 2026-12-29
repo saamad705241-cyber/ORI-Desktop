@@ -97,7 +97,7 @@ try {
     try:
         data = json.loads(completed.stdout.strip().splitlines()[-1])
         if not isinstance(data, dict):
-            raise ValueError("Unexpected Windows Update response")
+            raise TypeError("Unexpected Windows Update response")
         return data
     except Exception as exc:
         return {

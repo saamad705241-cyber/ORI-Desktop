@@ -11,13 +11,13 @@ normal users cannot edit it through Settings.
 # ---------------------------------------------------------------------------
 
 APP_NAME = "ORI"
-APP_VERSION = "3.6.4"
+APP_VERSION = "3.7.0"
 APP_RELEASE_LABEL = f"ORI {APP_VERSION}"
 APP_MODEL_LABEL = f"ORI Core {'.'.join(APP_VERSION.split('.')[:2])}"  # Product/runtime identity, not a foundation-model claim.
-BUILD_DATE = "14 November 2026"
+BUILD_DATE = "29 December 2026"
 RELEASE_DATE = BUILD_DATE
 PLANNED_FINAL_RELEASE = "November 2026"
-RELEASE_STATUS = "Windows maintenance release with real download progress, a visible ORI Update Assistant, SHA-256 verified Setup downloads, user-controlled Launch ORI after installation and rollback protection"
+RELEASE_STATUS = "Windows test build with Desktop Pilot, local voice and optional personal integrations and startup verification"
 
 # ORI acronym — official and canonical
 ORI_ACRONYM = {
@@ -61,7 +61,7 @@ ORI is a Windows-first personal desktop assistant for natural voice and text con
 supported research, file understanding, media tasks and user-approved computer actions.
 
 Current release state
-{RELEASE_STATUS}. Build date: {BUILD_DATE}. Planned final release: {PLANNED_FINAL_RELEASE}.
+{RELEASE_STATUS}. Build date: {BUILD_DATE}. Original planned final release: {PLANNED_FINAL_RELEASE}.
 This is a plan, not a claim that the release has shipped.
 
 Architecture
@@ -87,8 +87,8 @@ Windows installer and update capability in this candidate
 - Windows distribution uses a per-user Inno Setup installer around the PyInstaller application bundle. The bundle includes its Python interpreter and required Python packages, so end users do not need to install Python, Java or Node.js.
 - Setup creates a Start Menu shortcut, offers an optional Desktop shortcut and registers a normal Windows uninstaller. Settings also contains an uninstall action with a personal-data retention notice.
 - API credentials, preferences and long-term memory are stored separately under %LOCALAPPDATA%\\ORI and are preserved when the program is updated or uninstalled. Existing portable config and memory are migrated without overwriting newer user data.
-- Settings uses one progressive update button: Check for Updates → Download Update → Install & Restart. Each click performs only the current step; the Setup installer and SHA-256 sidecar are verified before restart/install is offered.
-- Install Update runs the verified Setup executable through a detached helper, checks a startup-ready marker and restores the previous program if the new installation fails.
+- Settings separates Check for Updates, Download Update and Open Update Assistant. Checking does not download anything; Settings displays real download byte progress, and SHA-256 is verified before installation is offered.
+- The Windows Update Assistant remains visible during Setup, then presents Launch ORI. It verifies the new process and keeps the previous program backup until the launched version passes a 15-second stability check.
 - A successful CI build is not a substitute for clean-machine Windows installation, update, rollback and uninstall testing. This candidate is not publicly release-verified until those tests pass.
 
 Coming soon / not enabled in this build

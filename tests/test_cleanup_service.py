@@ -1,5 +1,4 @@
 """Tests for core/cleanup_service.py."""
-import threading
 import time
 import unittest
 

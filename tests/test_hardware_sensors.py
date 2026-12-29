@@ -1,4 +1,4 @@
-from core.hardware_sensors import parse_lhm_cpu_temperature
+from core.hardware_sensors import parse_lhm_cpu_temperature, parse_lhm_gpu_temperature, get_system_temperature
 from actions import system_monitor
 
 
@@ -97,7 +97,7 @@ def test_lhm_json_supports_decimal_comma_sensor_values():
 def test_voice_system_status_uses_the_same_cpu_sensor_as_the_hud(monkeypatch):
     monkeypatch.setattr(
         system_monitor,
-        "get_cpu_temperature",
+        "get_system_temperature",
         lambda: {
             "temperature_c": 58.4,
             "sensor": "CPU Package",
@@ -109,13 +109,54 @@ def test_voice_system_status_uses_the_same_cpu_sensor_as_the_hud(monkeypatch):
 
 
 def test_voice_system_status_reports_unavailable_instead_of_guessing(monkeypatch):
-    monkeypatch.setattr(system_monitor, "get_cpu_temperature", lambda: None)
+    monkeypatch.setattr(system_monitor, "get_system_temperature", lambda: None)
     assert system_monitor._get_cpu_temp() == -1.0
 
 
 def test_voice_system_status_rejects_invalid_shared_sensor_data(monkeypatch):
     monkeypatch.setattr(
-        system_monitor, "get_cpu_temperature",
+        system_monitor, "get_system_temperature",
         lambda: {"temperature_c": 180.0, "sensor": "unknown"},
     )
     assert system_monitor._get_cpu_temp() == -1.0
+
+
+
+def test_lhm_json_reads_gpu_temperature_when_gpu_is_the_available_sensor():
+    payload = {
+        "Text": "Computer",
+        "Children": [{
+            "Text": "NVIDIA GeForce GT 1030",
+            "Type": "Hardware",
+            "Children": [{
+                "Text": "Temperatures",
+                "Children": [
+                    {"Text": "GPU Core", "Type": "Temperature", "Value": "49.0 °C", "RawValue": 49.0}
+                ],
+            }],
+        }],
+    }
+    reading = parse_lhm_gpu_temperature(payload)
+    assert reading == {
+        "temperature_c": 49.0,
+        "sensor": "GPU Core",
+        "provider": "LibreHardwareMonitor GPU",
+    }
+
+
+def test_system_temperature_prefers_cpu_then_uses_gpu_fallback(monkeypatch):
+    from core import hardware_sensors
+    payload = {
+        "Text": "Computer",
+        "Children": [{
+            "Text": "NVIDIA GeForce GT 1030",
+            "Children": [{"Text": "GPU Core", "Type": "Temperature", "Value": "47 °C"}],
+        }],
+    }
+    monkeypatch.setattr(hardware_sensors, "_read_lhm_payload", lambda: payload)
+    monkeypatch.setattr(hardware_sensors, "_read_legacy_wmi", lambda: None)
+    monkeypatch.setattr(hardware_sensors, "_read_psutil", lambda: None)
+    monkeypatch.setattr(hardware_sensors, "_read_nvidia_nvml_gpu_temperature", lambda: None)
+    reading = get_system_temperature()
+    assert reading["temperature_c"] == 47.0
+    assert reading["provider"] == "LibreHardwareMonitor GPU"

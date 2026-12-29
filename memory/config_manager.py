@@ -1,5 +1,4 @@
 import json
-from pathlib import Path
 
 from core.app_paths import get_app_data_dir
 
@@ -187,7 +186,7 @@ def save_push_to_talk_enabled(enabled: bool) -> None:
 
 def get_voice_interrupt_enabled() -> bool:
     """Whether verified user speech may interrupt ORI while it is speaking."""
-    return bool(load_api_keys().get("voice_interrupt_enabled", True))
+    return bool(load_api_keys().get("voice_interrupt_enabled", False))
 
 
 def save_voice_interrupt_enabled(enabled: bool) -> None:

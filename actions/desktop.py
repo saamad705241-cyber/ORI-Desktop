@@ -81,7 +81,15 @@ def _build_sandbox() -> dict:
     return sandbox
 
 
-def _execute_generated_code(code: str, player=None) -> str:
+def _execute_generated_code(code: str, player=None, confirmed: bool = False) -> str:
+    """Run model-generated desktop code only after an explicit confirmation.
+
+    The sandbox is deliberately small, but it still exposes pyautogui, ctypes
+    and the filesystem, so it is not a security boundary. A generated script is
+    therefore parked behind the same on-screen CONFIRM/CANCEL banner used for
+    shutdown: the assistant receives a pending message and cannot claim the
+    task was completed before the user accepts it.
+    """
     if not code or code.strip() == "UNSAFE":
         return "This action cannot be performed safely."
 
@@ -89,6 +97,31 @@ def _execute_generated_code(code: str, player=None) -> str:
     if code.startswith("```"):
         lines = code.split("\n")
         code  = "\n".join(lines[1:-1]).strip()
+
+    if not confirmed:
+        try:
+            from core import confirm
+            if confirm.pending_title():
+                return (
+                    "Another action is already awaiting confirmation, so this "
+                    "desktop code was not run. The outcome is unverified."
+                )
+            preview = code.strip()
+            if len(preview) > 1400:
+                preview = preview[:1400] + "\n…"
+            message = confirm.request(
+                "desktop-code",
+                "Run generated desktop code?",
+                "ORI generated this Python script for a desktop task. "
+                "Review it before allowing it to run:\n\n" + preview,
+                lambda: _execute_generated_code(code, player=player, confirmed=True),
+            )
+        except Exception as exc:
+            return (
+                "Generated desktop code was not run. "
+                f"The outcome is unverified ({type(exc).__name__}: {exc})."
+            )
+        return message + "\nThe outcome is unverified until the user confirms on the HUD."
 
     sandbox      = _build_sandbox()
     output_lines = []
@@ -108,8 +141,6 @@ def _execute_generated_code(code: str, player=None) -> str:
 
 
 def _ask_gemini_for_desktop_action(task: str) -> str:
-
-    from google import genai as _genai
 
     desktop = str(_get_desktop())
 

@@ -1,5 +1,3 @@
-from types import SimpleNamespace
-
 from core import weather_service
 
 
