@@ -2,6 +2,7 @@ package com.ori.companion
 
 import android.accessibilityservice.AccessibilityService
 import android.graphics.PixelFormat
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
@@ -32,9 +33,16 @@ class PhonePilot : AccessibilityService() {
 
     fun arm(instruction: String) {
         cancel()
-        val label = instruction.substringAfter(" ", "").trim()
+        val fill = instruction.startsWith("fill ", true)
+        val label = instruction.substringAfter(" ", "").substringBefore(" = ").trim()
+        val value = if (fill) instruction.substringAfter(" = ", "").trim() else ""
+        if (fill && (value.length !in 1..80 || manual.containsMatchIn(value) ||
+                Regex("(?i)pass(word|code)|api.?key|secret|token|[0-9]{4,}|[\\p{C}]").containsMatchIn(value))) {
+            toast("Use fill Label = short non-sensitive text.")
+            return
+        }
         val scroll = instruction.lowercase() in setOf("scroll up", "scroll down")
-        if (!scroll && (!instruction.startsWith("tap ", true) || label.isBlank() ||
+        if (!scroll && ((!fill && !instruction.startsWith("tap ", true)) || label.isBlank() ||
                 label.length > 64 || manual.containsMatchIn(label))) {
             toast("Use tap plus a safe, exact label or scroll up/down.")
             return
@@ -45,7 +53,7 @@ class PhonePilot : AccessibilityService() {
                 text = "ORI · $instruction"
                 setOnClickListener {
                     cancel()
-                    val ok = runCatching { execute(instruction, label, scroll) }.getOrDefault(false)
+                    val ok = runCatching { execute(instruction, label, scroll, value) }.getOrDefault(false)
                     toast(if (ok) "Action dispatched. Check the screen." else "No unique safe target. Continue manually.")
                 }
             })
@@ -60,7 +68,9 @@ class PhonePilot : AccessibilityService() {
         toast("Switch to the target app and press the ORI action once.")
     }
 
-    private fun execute(command: String, label: String, scroll: Boolean): Boolean {
+    private fun execute(command: String, label: String, scroll: Boolean, value: String): Boolean {
+        if (getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked) return false
+        val fill = value.isNotEmpty()
         val root = rootInActiveWindow ?: return false
         val pkg = root.packageName?.toString() ?: return false
         if (pkg == packageName || blocked.containsMatchIn(pkg)) return false
@@ -73,8 +83,8 @@ class PhonePilot : AccessibilityService() {
             val n = nodes.removeFirst()
             if (n.isPassword) return false
             if (n.isVisibleToUser && n.isEnabled && n.packageName?.toString() == pkg) {
-                val names = listOfNotNull(n.text?.toString(), n.contentDescription?.toString())
-                if (if (scroll) n.isScrollable else n.isClickable && !n.isEditable &&
+                val names = listOfNotNull(n.text?.toString(), n.contentDescription?.toString(), n.hintText?.toString())
+                if (if (scroll) n.isScrollable else (if (fill) n.isEditable && (n.text.isNullOrEmpty() || n.isShowingHintText) else n.isClickable && !n.isEditable) &&
                     names.any { it.trim().equals(label, true) } && names.none { manual.containsMatchIn(it) }) {
                     if (match != null) return false
                     match = n
@@ -85,7 +95,13 @@ class PhonePilot : AccessibilityService() {
         val target = match ?: return false
         if (!target.refresh() || target.isPassword || !target.isVisibleToUser ||
             rootInActiveWindow?.windowId != root.windowId) return false
-        if (!scroll && listOfNotNull(target.text, target.contentDescription).none { it.toString().trim().equals(label, true) }) return false
+        if (!scroll && listOfNotNull(target.text, target.contentDescription, target.hintText).none { it.toString().trim().equals(label, true) }) return false
+        if (fill) {
+            if (!target.isEditable || (!target.text.isNullOrEmpty() && !target.isShowingHintText)) return false
+            val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value) }
+            return target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) && target.refresh() &&
+                !target.isPassword && target.text?.toString() == value
+        }
         return target.performAction(when {
             !scroll -> AccessibilityNodeInfo.ACTION_CLICK
             command.endsWith("up", true) -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD

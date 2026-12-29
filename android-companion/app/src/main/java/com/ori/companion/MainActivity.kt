@@ -89,7 +89,7 @@ class MainActivity : Activity() {
     private fun pairDevice() {
         val base = baseUrl.text.toString().trim().trimEnd('/')
         val code = pairingCode.text.toString().trim().uppercase()
-        if (!base.startsWith("https://") || code.length != 8) {
+        if (!base.startsWith("https://") || runCatching { URL(base).let { it.host.isBlank() || it.userInfo != null || it.file.isNotEmpty() || it.ref != null } }.getOrDefault(true) || code.length != 8) {
             Toast.makeText(this, "Enter the ORI URL and 8-character code", Toast.LENGTH_LONG).show()
             return
         }

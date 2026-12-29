@@ -1,4 +1,4 @@
-# ORI Screen Companion for Android
+# ORI Assistant for Android
 
 This is the optional native Android companion for **phone-to-ORI screen sharing**.
 The browser-based remote dashboard remains the normal phone controller. Android
@@ -19,12 +19,19 @@ native app is required to request Android's system `MediaProjection` permission.
 ## Build
 
 1. Open this `android-companion` folder in Android Studio (Giraffe or newer).
-2. Install Android SDK Platform 35 and a compatible JDK 17.
+2. Install Android SDK Platform 36 and a compatible JDK 17.
 3. Let Android Studio sync the Gradle project.
 4. Build the `app` debug APK and install it on the Android phone.
 
-The project sources are supplied, but this environment did not have Android SDK /
-Gradle tooling, so an APK has **not** been built or device-tested here.
+## Assistant and local commands
+
+The QA workflow builds the debug APK with Gradle 9.6.1 and JDK 17. An APK build does not prove device compatibility.
+
+- Type `brief`, `timer 10` or `alarm 07:15` and tap **Run command**. **Help** lists the supported commands. The clock and dialer open their own system screens.
+- Save a named routine with `study = battery, volume 30, timer 25`. Enter `study` to run it or `forget routine study` to clear it.
+- **Import model** accepts a compatible LiteRT-LM model file from your device. Use **Ask offline** for CPU inference. The APK omits model weights. A vision-capable model is required for **Choose picture** or **Ask about photo**. The latter uses the camera app's preview. Android speech recognition and TTS depend on installed system services. The recognition service receives a preference for offline recognition.
+- Accessibility is optional. After enabling ORI, type `tap Details`, `scroll down` or `fill Search = Delhi`, tap **Pilot**, switch apps and verify the action in the floating strip. Each approval acts once, expires in 30 seconds and can be stopped. Fill is limited to one matching empty labeled field. Review the result yourself. Disable the service in Android Settings after testing.
+- **Sync with PC** requires trusted HTTPS, pairing, desktop sync and the phone checkbox. It sends up to 100 recent records and caches the shared response. Notes and chat are kept in app-private storage. Avoid secrets. Clearing one copy leaves the other devices unchanged.
 
 ## Pairing
 
@@ -45,8 +52,7 @@ itself. For HTTPS use, copy that public `.crt` file to the phone and install it
 as a user CA certificate from Android Settings → Security → Encryption &
 credentials → Install a certificate. The app's network security configuration
 allows user-installed certificates. **Never copy `jarvis.key` to the phone.**
-If ORI is configured for plain HTTP on a trusted private LAN, no certificate
-installation is needed, but traffic is not encrypted.
+This companion requires HTTPS. Never install a certificate from an unknown device.
 
 ## Security notes
 

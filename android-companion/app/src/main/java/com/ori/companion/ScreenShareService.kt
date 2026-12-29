@@ -47,7 +47,7 @@ class ScreenShareService : Service() {
         val resultCode = intent?.getIntExtra("result_code", 0) ?: 0
         val data = if (Build.VERSION.SDK_INT >= 33) intent?.getParcelableExtra("projection_data", Intent::class.java)
                    else @Suppress("DEPRECATION") intent?.getParcelableExtra("projection_data")
-        if (baseUrl.isBlank() || token.isBlank() || data == null || resultCode == 0) {
+        if (!baseUrl.startsWith("https://") || token.isBlank() || data == null || resultCode == 0) {
             stopSelf(); return START_NOT_STICKY
         }
         if (Build.VERSION.SDK_INT >= 29) {
@@ -132,6 +132,7 @@ class ScreenShareService : Service() {
         var connection: HttpURLConnection? = null
         try {
             connection = (URL("$baseUrl/api/phone-screen/frame").openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
                 requestMethod = "POST"; connectTimeout = 2500; readTimeout = 2500
                 doOutput = true; setFixedLengthStreamingMode(bytes.size)
                 setRequestProperty("Authorization", "Bearer $token")

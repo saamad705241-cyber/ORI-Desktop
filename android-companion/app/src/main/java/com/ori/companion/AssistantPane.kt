@@ -17,10 +17,11 @@ class AssistantPane(private val host: Activity, root: LinearLayout) {
     private val prefs = host.getSharedPreferences("ori_companion", Activity.MODE_PRIVATE)
     private val executor = Executors.newSingleThreadExecutor()
     private val brain = LocalBrain(host.applicationContext)
+    private val commands = QuickActions(host)
     private val speaker = TextToSpeech(host) {}
     private val answer = TextView(host).apply {
         setTextColor(Color.WHITE); textSize = 16f
-        text = "Ask offline, save notes, or use Pilot for a single tap or scroll."
+        text = "Ask offline, save notes, or use Pilot for a single tap, fill or scroll."
         setTextIsSelectable(true)
     }
     private val input = EditText(host).apply {
@@ -49,23 +50,29 @@ class AssistantPane(private val host: Activity, root: LinearLayout) {
             host.startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 72)
         }, "Save note" to { saveNote() }, "View history" to { answer.text = contextText(true) })
+        row("Run command" to { answer.text = commands.run(input.text.toString()) },
+            "Help" to { answer.text = commands.run("") })
+        row("Ask about photo" to { host.startActivityForResult(Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE), 73) },
+            "Choose picture" to { host.startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*"), 74) })
         root.addView(shared)
         row("Sync with PC" to { sync() }, "Clear local data" to {
             prefs.edit().remove("records").remove("remote").apply(); answer.text = "Local chat and notes cleared."
         })
         row("Pilot" to {
             val service = PhonePilot.instance
-            if (service == null) answer.text = "Enable ORI in Accessibility first. Type tap Details or scroll down and press Pilot."
+            if (service == null) answer.text = "Enable ORI in Accessibility first. Type tap Details, fill Search = Delhi or scroll down and press Pilot."
             else service.arm(input.text.toString().trim())
         }, "Accessibility" to { host.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) })
     }
 
     private fun records(key: String) = JSONArray(prefs.getString(key, "[]") ?: "[]")
-    @Synchronized private fun add(kind: String, text: String) {
+    @Synchronized private fun add(kind: String, text: String): Boolean {
+        if (Regex("(?i)password|passcode|api.?key|\\b(otp|pin|token|cvv|secret)\\b|(?:[0-9][ -]?){13,19}|पासवर्ड|ओटीपी").containsMatchIn(text)) return false
         val items = records("records")
         items.put(JSONObject().put("kind", kind).put("text", text.take(900)).put("id", java.util.UUID.randomUUID().toString()))
         while (items.length() > 100) items.remove(0)
         prefs.edit().putString("records", items.toString()).apply()
+        return true
     }
     private fun contextText(includeRemote: Boolean): String {
         val seen = mutableSetOf<String>()
@@ -88,7 +95,7 @@ class AssistantPane(private val host: Activity, root: LinearLayout) {
     }
     private fun saveNote() {
         val text = input.text.toString().trim()
-        if (text.isNotEmpty()) { add("note", text); answer.text = "Saved on this device." }
+        if (text.isNotEmpty()) { answer.text = if (add("note", text)) "Saved on this device." else "Avoid sensitive notes." }
     }
     private fun ask() {
         val q = input.text.toString().trim()
@@ -120,7 +127,33 @@ class AssistantPane(private val host: Activity, root: LinearLayout) {
             } finally { conn.disconnect() }
         }
     }
+    @Suppress("DEPRECATION")
     fun receive(code: Int, data: Intent?) {
+        if (code == 73 || code == 74) {
+            val query = input.text.toString().trim().ifEmpty { "Describe the photo." }
+            background("Analyzing on this phone…") {
+                val bytes = if (code == 73) {
+                    val picture = data?.extras?.get("data") as? android.graphics.Bitmap ?: error("Camera returned no preview.")
+                    java.io.ByteArrayOutputStream().apply {
+                        picture.compress(android.graphics.Bitmap.CompressFormat.JPEG, 95, this)
+                    }.toByteArray()
+                } else {
+                    val uri = data?.data ?: error("Select a picture.")
+                    val limits = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    host.contentResolver.openInputStream(uri)!!.use { android.graphics.BitmapFactory.decodeStream(it, null, limits) }
+                    require(limits.outWidth > 0 && limits.outHeight > 0) { "Select a supported picture." }
+                    limits.inJustDecodeBounds = false
+                    while (maxOf(limits.outWidth, limits.outHeight) / limits.inSampleSize.coerceAtLeast(1) > 1280)
+                        limits.inSampleSize = 2 * limits.inSampleSize.coerceAtLeast(1)
+                    val picture = host.contentResolver.openInputStream(uri)!!.use { android.graphics.BitmapFactory.decodeStream(it, null, limits) }
+                        ?: error("Image unavailable.")
+                    java.io.ByteArrayOutputStream().apply {
+                        picture.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, this)
+                    }.toByteArray()
+                }
+                brain.ask(query, "", bytes)
+            }
+        }
         if (code == 71) input.setText(data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull())
         if (code == 72) data?.data?.let { uri -> background("Importing local model…") {
             brain.install(uri); "Model imported. Ask offline is ready."

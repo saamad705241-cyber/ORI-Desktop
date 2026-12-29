@@ -1,3 +1,3 @@
 <resources>
-    <string name="pilot_description">When you request a single tap or scroll, ORI shows a local confirmation over the target app. No screen text is transmitted. The request expires after 30 seconds.</string>
+    <string name="pilot_description">When you request a single tap, field fill or scroll, ORI shows a local confirmation over the target app. No screen text is transmitted. The request expires after 30 seconds.</string>
 </resources>
