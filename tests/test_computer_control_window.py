@@ -155,3 +155,37 @@ def test_desktop_code_without_confirmation_is_unverified():
     result = desktop._execute_generated_code("value = 1")
 
     assert "outcome is unverified" in result
+
+
+def test_click_requires_coordinates_and_never_clicks_current_pointer(monkeypatch):
+    calls = []
+    monkeypatch.setattr(control, "_PYAUTOGUI", True)
+    monkeypatch.setattr(control, "pyautogui", SimpleNamespace(
+        size=lambda: (1920, 1080),
+        click=lambda *args, **kwargs: calls.append((args, kwargs)),
+    ))
+
+    result = control._click()
+
+    assert "coordinates are missing" in result
+    assert calls == []
+
+
+def test_click_rejects_coordinates_outside_screen(monkeypatch):
+    calls = []
+    monkeypatch.setattr(control, "_PYAUTOGUI", True)
+    monkeypatch.setattr(control, "pyautogui", SimpleNamespace(
+        size=lambda: (1920, 1080),
+        click=lambda *args, **kwargs: calls.append((args, kwargs)),
+    ))
+
+    result = control._click(3000, 500)
+
+    assert "outside" in result
+    assert calls == []
+
+
+def test_chatgpt_alias_resolves_to_official_website(monkeypatch):
+    monkeypatch.setattr(open_app, "_SYSTEM", "Windows")
+    assert open_app._normalize("ChatGPT") == "https://chatgpt.com"
+    assert open_app._normalize("chat gpt") == "https://chatgpt.com"

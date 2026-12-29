@@ -12,6 +12,7 @@ import io
 import json
 import sys
 from pathlib import Path
+from core.app_paths import get_config_dir
 
 import numpy as np
 
@@ -42,7 +43,7 @@ def _base_dir() -> Path:
 
 
 _BASE        = _base_dir()
-_CONFIG_PATH = _BASE / "config" / "api_keys.json"
+_CONFIG_PATH = get_config_dir() / "api_keys.json"
 
 
 def _load_config() -> dict:

@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "3.6.4"
+  #define MyAppVersion "3.7.0"
 #endif
 
 #define MyAppName "ORI"
@@ -52,5 +52,5 @@ Source: "..\dist\ORI\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs c
 Name: "{autoprograms}\ORI"; Filename: "{app}\ORI.exe"; WorkingDir: "{app}"
 Name: "{autodesktop}\ORI"; Filename: "{app}\ORI.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
-[Run]
-Filename: "{app}\ORI.exe"; Description: "Launch ORI"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
+; ORI is intentionally not auto-launched by Setup.
+; The Update Assistant provides a separate LAUNCH ORI button after verification.

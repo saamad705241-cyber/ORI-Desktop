@@ -71,8 +71,21 @@ def _speak_with_system_voice(text: str, config: dict[str, Any]) -> None:
             except Exception:
                 pass
 
-        engine.say(text)
-        engine.runAndWait()
+        cancel = config.get("speech_cancel")
+        if cancel and os.name == "nt":
+            def stop_at_word(*unused):
+                if cancel.is_set():
+                    engine.stop()
+            handle = engine.connect("started-word", stop_at_word)
+        else:
+            handle = None
+        try:
+            if not cancel or not cancel.is_set():
+                engine.say(text)
+                engine.runAndWait()
+        finally:
+            if handle is not None:
+                engine.disconnect(handle)
     finally:
         if engine is not None:
             try:

@@ -37,7 +37,8 @@ def get_base_dir() -> Path:
 
 
 BASE_DIR    = get_base_dir()
-CONFIG_PATH = BASE_DIR / "config" / "api_keys.json"
+from core.app_paths import get_config_dir
+CONFIG_PATH = get_config_dir() / "api_keys.json"
 
 _DEFAULTS = {
     "llm_url":      "http://localhost:11434",
@@ -53,6 +54,10 @@ def get_llm_provider() -> str:
 
 
 def _load_config() -> dict:
+    from core.companion import settings
+    if settings().get("offline"):
+        return {"llm_model": settings().get("model") or "llama3.2", "llm_url": "http://127.0.0.1:11434",
+                "llm_provider": "ollama"}
     try:
         return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
     except Exception:
@@ -79,7 +84,7 @@ def ensure_ollama_running(timeout: int = 15) -> bool:
             else:
                 print(f"[LLM] Server at {url} returned non-200.  Is it running?")
             return ok
-        except Exception as e:
+        except Exception:
             print(
                 f"[LLM] Cannot reach OpenAI-compatible server at {url}.\n"
                 "      Make sure LM Studio / LocalAI / Jan is running and the server is started."

@@ -24,6 +24,7 @@ class MainActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var shareButton: Button
     private var pairedToken: String? = null
+    private lateinit var assistant: AssistantPane
     private val projectionRequest = 4107
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -36,6 +37,12 @@ class MainActivity : Activity() {
             status.text = "PAIRED · READY TO SHARE"
             shareButton.isEnabled = true
         }
+    }
+
+    override fun onDestroy() {
+        assistant.close()
+        worker.shutdown()
+        super.onDestroy()
     }
 
     private fun buildUi() {
@@ -60,14 +67,16 @@ class MainActivity : Activity() {
         val pairButton = Button(this).apply { text = "PAIR WITH ORI" }
         shareButton = Button(this).apply { text = "SHARE PHONE SCREEN"; isEnabled = false }
         val stopButton = Button(this).apply { text = "STOP SHARING" }
-        root.addView(label("ORI SCREEN COMPANION", 22f))
+        root.addView(label("ORI    /    ASSISTANT", 22f))
+        assistant = AssistantPane(this, root)
+        root.addView(label("PAIR & SHARE", 18f))
         root.addView(label("Secure, user-approved screen sharing to your paired ORI desktop."))
         root.addView(label("ORI SERVER ADDRESS")); root.addView(baseUrl)
         root.addView(label("ONE-TIME PAIRING CODE")); root.addView(pairingCode)
         root.addView(pairButton); root.addView(status)
         root.addView(shareButton); root.addView(stopButton)
         root.addView(label("Your phone shows Android's native screen-capture consent dialog. Sharing stops when you press STOP or revoke Android's permission."))
-        setContentView(root)
+        setContentView(android.widget.ScrollView(this).apply { addView(root) })
 
         pairButton.setOnClickListener { pairDevice() }
         shareButton.setOnClickListener { requestScreenCapture() }
@@ -80,7 +89,7 @@ class MainActivity : Activity() {
     private fun pairDevice() {
         val base = baseUrl.text.toString().trim().trimEnd('/')
         val code = pairingCode.text.toString().trim().uppercase()
-        if (!(base.startsWith("https://") || base.startsWith("http://")) || code.length != 8) {
+        if (!base.startsWith("https://") || runCatching { URL(base).let { it.host.isBlank() || it.userInfo != null || it.file.isNotEmpty() || it.ref != null } }.getOrDefault(true) || code.length != 8) {
             Toast.makeText(this, "Enter the ORI URL and 8-character code", Toast.LENGTH_LONG).show()
             return
         }
@@ -88,7 +97,7 @@ class MainActivity : Activity() {
         worker.execute {
             try {
                 val connection = (URL("$base/api/companion/pair").openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"; connectTimeout = 5000; readTimeout = 7000
+                    instanceFollowRedirects = false; requestMethod = "POST"; connectTimeout = 5000; readTimeout = 7000
                     doOutput = true; setRequestProperty("Content-Type", "application/json")
                 }
                 connection.outputStream.use { it.write(JSONObject().put("code", code).toString().toByteArray()) }
@@ -120,13 +129,16 @@ class MainActivity : Activity() {
     @Deprecated("Android MediaProjection activity result is required by the platform API")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode != projectionRequest) return
+        if (requestCode != projectionRequest) {
+            if (resultCode == RESULT_OK) assistant.receive(requestCode, data)
+            return
+        }
         if (resultCode != Activity.RESULT_OK || data == null) {
             status.text = "SCREEN CAPTURE PERMISSION DENIED"
             return
         }
         val token = pairedToken ?: run { status.text = "PAIR WITH ORI FIRST"; return }
-        val base = baseUrl.text.toString().trim().trimEnd('/')
+        val base = getSharedPreferences("ori_companion", Context.MODE_PRIVATE).getString("base_url", "") ?: return
         val service = Intent(this, ScreenShareService::class.java).apply {
             putExtra("result_code", resultCode)
             putExtra("projection_data", data)

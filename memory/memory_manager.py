@@ -2,7 +2,6 @@ import json
 import re
 from datetime import datetime
 from threading import Lock
-from pathlib import Path
 
 from core.app_paths import get_app_data_dir
 

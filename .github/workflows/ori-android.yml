@@ -1,0 +1,32 @@
+name: ORI Android companion QA
+on:
+  pull_request:
+    paths:
+      - "android-companion/**"
+      - ".github/workflows/ori-android.yml"
+  push:
+    branches: [feat/ori-companion-qa]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          java-version: "17"
+          distribution: temurin
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.6.1"
+      - run: ls "$ANDROID_HOME/platforms" "$ANDROID_HOME/build-tools"
+      - run: gradle -p android-companion :app:assembleDebug :app:testDebugUnitTest --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ORI-Android-Companion-QA
+          path: android-companion/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 7

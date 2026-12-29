@@ -42,6 +42,7 @@ import time
 import json
 import sys
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from collections import deque
 from datetime import datetime
 from pathlib import Path
@@ -81,13 +82,21 @@ from memory.config_manager     import (
 )
 from core.app_paths            import get_app_data_dir
 from core.crash_diagnostics    import install_crash_diagnostics, log_diagnostic
-from core.audio_stream         import collect_audio_batch
+from core.audio_stream         import (
+    append_transcript_fragment, collect_audio_batch, enqueue_audio_bytes, extract_audio_parts,
+)
+from core.voice_leveler        import VoiceLeveler
+from core.live_tool_policy     import (
+    behavior_for_tool, scheduling_for_tool, function_response_payload,
+    supports_async_live_tools,
+)
 from core                     import gemini as _gemini
 from core.plugin_loader        import discover_plugins
 from core                      import undo as undo_stack
 from core                      import confirm as confirm_gate
 from core                      import audio_devices
 from core.action_loader        import discover_actions
+from core import companion
 from core.audio_spectrum        import pcm_spectrum as _pcm_spectrum
 from core.echo                 import EchoGuard
 from core.voice_activity      import VoiceActivityGate
@@ -237,17 +246,6 @@ _CTRL_RE = re.compile(r"<ctrl\d+>", re.IGNORECASE)
 # so only longer ones are treated as duplicates.
 _REPEAT_MIN = 12
 
-
-def _is_repeat_chunk(txt: str, buf: list) -> bool:
-    """True if this transcript chunk has already been seen this turn.
-
-    Guards against the API re-sending the tail of a response across the several
-    turn_completes a tool-using turn produces.
-    """
-    if len(txt) < _REPEAT_MIN:
-        return bool(buf) and txt == buf[-1]
-    joined = " ".join(buf)
-    return txt in joined
 
 def _clean_transcript(text: str) -> str:    
     text = _CTRL_RE.sub("", text)
@@ -485,6 +483,7 @@ def _keep_context_of(exc: BaseException) -> bool:
 class JarvisLive:
     def __init__(self, ui: JarvisUI):
         self.ui             = ui
+        self._voice_stream = None
         self._asst_name     = "ORI"   # updated each session from config
         self.session              = None
         self.audio_in_queue       = None
@@ -502,7 +501,26 @@ class JarvisLive:
         self._screen_watch_enabled = False   # explicit continuous screen sharing to Gemini Live
         self._screen_watch_task: asyncio.Task | None = None
         self._live_input_lock = asyncio.Lock()
+        # All writes to the Live WebSocket are serialized. Audio, tool responses,
+        # and occasional text/image updates must never race on one connection.
+        self._session_send_lock = asyncio.Lock()
         self._active_tool_running = False
+        self._active_tool_count = 0
+        self._blocking_tool_count = 0
+        self._tool_indicator_counts: dict[str, int] = {}
+        self._tool_task_group: asyncio.TaskGroup | None = None
+        self._tool_session = None
+        self._tool_slots: asyncio.Semaphore | None = None
+        self._tool_executor = ThreadPoolExecutor(
+            max_workers=4, thread_name_prefix="ori-action"
+        )
+        # Audio writes have a dedicated thread so slow browser/filesystem tasks
+        # can never starve the speaker output path.
+        self._audio_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="ori-audio"
+        )
+        self._tool_behaviors: dict[str, str] = {}
+        self._tool_schedules: dict[str, str | None] = {}
         self._action_voice_run = 0
         self._tool_voice_buffer = deque(maxlen=20)
         self._interrupted          = False   # True while draining audio after user interrupt
@@ -513,6 +531,9 @@ class JarvisLive:
         self._mic_queue_drops      = 0
         self._last_mic_queue_warning = 0.0
         self._audio_output_primed  = False
+        # Incremented on every interruption so an in-flight producer cannot
+        # enqueue stale audio after the playback queue has been flushed.
+        self._audio_generation = 0
         self._last_audio_warning   = 0.0
         # Push-to-talk
         self._ptt_enabled          = False
@@ -727,31 +748,118 @@ class JarvisLive:
                             notify=lambda m: self.ui.write_log(f"SYS: {m}"))
 
     def plugin_say(self, instruction: str) -> None:
+        """Show task progress without injecting a second model turn mid-action.
+
+        Sending client content while a function call is still running can overlap
+        Live audio generation and produce voice glitches. The final function result
+        is returned to Gemini, which then speaks once using the configured voice.
         """
-        Thread-safe speech channel for plugins: lets a plugin ask ORI to
-        say something short WHILE its run() is still executing (plugins block
-        their executor thread, so they can't speak through the tool response
-        until they finish). The instruction is injected into the Live session
-        exactly like a proactive check-in; Gemini phrases it naturally in the
-        user's language. Silently a no-op when no session is connected.
-        """
-        loop = getattr(self, "_loop", None)
-        if not loop or not self.session:
+        self._report_tool_progress(instruction)
+
+    def _report_tool_progress(self, message: str) -> None:
+        text = " ".join(str(message or "").split()).strip()
+        if not text:
             return
-
-        async def _say():
-            try:
-                await self.session.send_client_content(
-                    turns={"role": "user", "parts": [{"text": instruction}]},
-                    turn_complete=True,
-                )
-            except Exception as e:
-                print(f"[PluginSay] {e}")
-
         try:
-            asyncio.run_coroutine_threadsafe(_say(), loop)
-        except Exception as e:
-            print(f"[PluginSay] {e}")
+            self.ui.write_log(f"SYS: {text[:240]}")
+        except Exception:
+            pass
+
+    async def _send_client_content(self, *, session=None, **payload) -> bool:
+        """Serialize turn-based sends against audio and tool-response writes."""
+        target = session or self.session
+        if target is None:
+            return False
+        async with self._session_send_lock:
+            if self.session is not target:
+                return False
+            await target.send_client_content(**payload)
+        return True
+
+    async def _send_realtime_input(self, *, session=None, **payload) -> bool:
+        """Serialize PCM/video packets with all other writes on the Live socket."""
+        target = session or self.session
+        if target is None:
+            return False
+        async with self._live_input_lock:
+            async with self._session_send_lock:
+                if self.session is not target:
+                    return False
+                await target.send_realtime_input(**payload)
+        return True
+
+    async def _send_tool_response(self, function_responses, *, session=None) -> bool:
+        target = session or self.session
+        if target is None:
+            return False
+        async with self._session_send_lock:
+            if self.session is not target:
+                return False
+            await target.send_tool_response(function_responses=function_responses)
+        return True
+
+    def _behavior_for_tool(self, name: str) -> str:
+        return self._tool_behaviors.get(str(name), behavior_for_tool(name))
+
+    def _scheduling_for_tool(self, name: str) -> str | None:
+        return self._tool_schedules.get(
+            str(name), scheduling_for_tool(name, behavior=self._behavior_for_tool(name))
+        )
+
+    def _append_session_log(self, line: str) -> None:
+        """Keep a bounded recent conversation history for long-running sessions."""
+        self._session_log.append(str(line)[:4000])
+        if len(self._session_log) > 500:
+            del self._session_log[:-500]
+
+    def _tool_started(self, access: set[str], behavior: str) -> None:
+        if self._active_tool_count == 0:
+            clear_cancel_request()
+            with self._barge_in_lock:
+                self._barge_in_triggered = False
+        self._active_tool_count += 1
+        if behavior == "BLOCKING":
+            self._blocking_tool_count += 1
+        self._active_tool_running = self._blocking_tool_count > 0
+        for indicator in access:
+            count = self._tool_indicator_counts.get(indicator, 0) + 1
+            self._tool_indicator_counts[indicator] = count
+            if count == 1:
+                self.ui.set_access_indicator(indicator, True)
+
+    def _tool_finished(self, access: set[str], behavior: str) -> None:
+        self._active_tool_count = max(0, self._active_tool_count - 1)
+        if behavior == "BLOCKING":
+            self._blocking_tool_count = max(0, self._blocking_tool_count - 1)
+        self._active_tool_running = self._blocking_tool_count > 0
+        for indicator in access:
+            count = max(0, self._tool_indicator_counts.get(indicator, 0) - 1)
+            if count:
+                self._tool_indicator_counts[indicator] = count
+            else:
+                self._tool_indicator_counts.pop(indicator, None)
+                self.ui.set_access_indicator(indicator, False)
+        if self._active_tool_count == 0:
+            self._action_voice_run = 0
+            self._tool_voice_buffer.clear()
+
+    async def _complete_background_tool_call(self, fc, session) -> None:
+        """Execute one NON_BLOCKING tool and deliver its result when ready."""
+        try:
+            response = await self._execute_tool(fc)
+            if self.session is not session:
+                return
+            await self._send_tool_response([response], session=session)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log_diagnostic(
+                f"Background tool completion failed: {getattr(fc, 'name', 'unknown')}: {exc}",
+                exc_info=sys.exc_info(),
+            )
+            self.ui.write_log(
+                f"ERR: {getattr(fc, 'name', 'Tool')} could not return its result: {type(exc).__name__}."
+            )
 
     def request_reconnect(self, keep_context: bool = True, reason: str = ""):
         """Thread-safe: ask the run loop to tear down and rebuild the Live
@@ -839,12 +947,13 @@ class JarvisLive:
         if self._wake_enabled and not self._awake:
             self.ui.write_log("SYS: I'm asleep — say 'Hey Jarvis' or tap WAKE NOW first.")
             return
+        companion.log_turn("user", text)
         asyncio.run_coroutine_threadsafe(
-            self.session.send_client_content(
+            self._send_client_content(
                 turns={"role": "user", "parts": [{"text": text}]},
-                turn_complete=True
+                turn_complete=True,
             ),
-            self._loop
+            self._loop,
         )
 
     def _tail_active(self) -> bool:
@@ -923,7 +1032,7 @@ class JarvisLive:
             pass
 
     def _accept_voice_barge_in(self, buffered_audio: list[bytes]) -> None:
-        """Stop current output/action and forward the confirmed speech pre-roll."""
+        """Stop current output/action and forward only the confirmed speech pre-roll."""
         self.interrupt()
         loop = asyncio.get_running_loop()
         def unlock_barge_gate():
@@ -932,7 +1041,18 @@ class JarvisLive:
         loop.call_later(1.5, unlock_barge_gate)
         if self.ui.muted or self._phone_active or not self.out_queue:
             return
+        # Any microphone packets already waiting upstream pre-date the confirmed
+        # interruption. Remove them before replaying the captured pre-roll, or
+        # Gemini can hear the same opening words twice.
+        while True:
+            try:
+                self.out_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
         for audio_chunk in buffered_audio:
+            if self._voice_stream is not None:
+                self._voice_stream.push(audio_chunk)
+                continue
             try:
                 self.out_queue.put_nowait({
                     "data": audio_chunk,
@@ -941,9 +1061,28 @@ class JarvisLive:
             except asyncio.QueueFull:
                 break
 
+    def _drain_audio_output_queue(self) -> int:
+        """Drain speaker PCM on the asyncio thread and reset playback state."""
+        queue = self.audio_in_queue
+        drained = 0
+        if queue is not None:
+            while True:
+                try:
+                    queue.get_nowait()
+                    drained += 1
+                except asyncio.QueueEmpty:
+                    break
+        self._audio_output_primed = False
+        if self._turn_done_event:
+            self._turn_done_event.clear()
+        self.set_speaking(False)
+        self.ui.set_access_indicator("speaker", False)
+        return drained
+
     def interrupt(self) -> None:
-        """Stop ORI mid-speech: drain queued audio and open mic immediately."""
+        """Stop ORI mid-speech without touching asyncio queues from the UI thread."""
         self._interrupted = True
+        self._audio_generation += 1  # invalidate any producer waiting for queue space
         # Stop cooperative desktop actions immediately (typing, waits, chunked
         # clipboard entry) as well as draining pending speech output.
         try:
@@ -954,25 +1093,23 @@ class JarvisLive:
         self._tool_voice_buffer.clear()
         self._action_voice_run = 0
         self._audio_output_primed = False
-        q = self.audio_in_queue
-        if q:
-            drained = 0
-            while True:
-                try:
-                    q.get_nowait()
-                    drained += 1
-                except Exception:
-                    break
-            if drained:
-                print(f"[ORI] ✋ Interrupted — {drained} audio chunks discarded")
         self.set_speaking(False)
         self.ui.set_state("INTERRUPTED")
-        if self._turn_done_event:
-            self._turn_done_event.clear()
         self.ui.write_log("SYS: Interrupted — listening...")
+
+        # asyncio.Queue is not thread-safe. UI clicks arrive on the Qt thread,
+        # so marshal the actual drain to the Live event loop.
+        loop = self._loop
+        if loop is not None and loop.is_running() and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(self._drain_audio_output_queue)
+            except Exception:
+                pass
+        else:
+            self._drain_audio_output_queue()
+
         # Keep an explicit interrupted acknowledgement briefly, then return to
         # LISTENING if nothing else has changed the state in the meantime.
-        loop = self._loop
         if loop is not None and loop.is_running() and not loop.is_closed():
             def _schedule_restore():
                 async def _restore_listening():
@@ -991,32 +1128,37 @@ class JarvisLive:
         if not self._loop or not self.session:
             return
         asyncio.run_coroutine_threadsafe(
-            self.session.send_client_content(
+            self._send_client_content(
                 turns={"role": "user", "parts": [{"text": text}]},
-                turn_complete=True
+                turn_complete=True,
             ),
-            self._loop
+            self._loop,
         )
 
     def speak_error(self, tool_name: str, error: str):
         short = str(error)[:120]
         self.ui.write_log(f"ERR: {tool_name} — {short}")
-        self.speak(f"{tool_name} encountered an error. {short}")
+        # The tool response itself carries the error back to Gemini. Starting
+        # a second user-text turn here can overlap the current voice response.
+        self._report_tool_progress(f"{tool_name} encountered an error: {short}")
 
     def _build_config(self) -> types.LiveConnectConfig:
         from datetime import datetime
 
         # Load customization from config
         try:
-            _cfg = json.loads(open(API_CONFIG_PATH, encoding="utf-8").read())
+            with open(API_CONFIG_PATH, encoding="utf-8") as _cfg_file:
+                _cfg = json.load(_cfg_file)
             # Canonical product identity is developer-controlled, not an ordinary preference.
             self._asst_name = "ORI"
             _user_name = (_cfg.get("user_name") or "").strip()
+            _user_salutation = str(_cfg.get("user_salutation") or "").strip()
             _preferred_language = str(_cfg.get("preferred_language") or "Auto detect")
             _conversation_style = str(_cfg.get("conversation_style") or "Natural & friendly")
         except Exception:
             self._asst_name = "ORI"
             _user_name = ""
+            _user_salutation = ""
             _preferred_language = "Auto detect"
             _conversation_style = "Natural & friendly"
 
@@ -1049,10 +1191,20 @@ class JarvisLive:
         # Address form is a property of the language being spoken, so it is
         # stated as a principle rather than a two-language lookup — the model
         # already knows the respectful register of whatever language it is in.
-        _addr = (f"ADDRESS: Use the user's preferred name '{_user_name}' naturally when it helps."
-                 if _user_name
-                 else "ADDRESS: Use a natural, respectful tone in the user's language. "
-                      "Do not default to 'sir', an honorific, or the user's name in every reply.")
+        _addr_parts = []
+        if _user_name:
+            _addr_parts.append(f"Use the user's preferred name '{_user_name}' naturally when it helps.")
+        if _user_salutation in {"Sir", "Ma'am"}:
+            native_title = "सर" if _user_salutation == "Sir" else "मैम"
+            _addr_parts.append(
+                f"Address the user respectfully as '{_user_salutation}' in English or '{native_title}' in Hindi, "
+                "using the natural equivalent in other languages. Use it naturally, not in every sentence."
+            )
+        if not _addr_parts:
+            _addr_parts.append(
+                "Use a natural, respectful tone in the user's language. Do not invent a name or honorific."
+            )
+        _addr = "ADDRESS: " + " ".join(_addr_parts)
         identity_ctx = (
             device_ctx
             + f"[IDENTITY]\n"
@@ -1082,18 +1234,31 @@ class JarvisLive:
                       + self._plugin_registry.get_tool_declarations())
         _names = {(d.get("name") if isinstance(d, dict) else getattr(d, "name", ""))
                   for d in _all_decls}
-        # Gemini 3.8 Live defaults to non-blocking function calls. ORI's current
-        # action executor awaits a function, performs the desktop action, and
-        # sends its result before allowing the conversation to continue. Mark
-        # undeclared behavior as BLOCKING so the spoken answer follows the real
-        # action result rather than racing ahead of Chrome/file operations.
+        # Keep read-only lookups and safe launches non-blocking. The receiver
+        # dispatches them to background tasks, so Gemini can keep listening and
+        # speaking while the desktop action executes. Mutating tools remain
+        # blocking until the backend has a verified result.
         _live_tool_decls = []
+        self._tool_behaviors = {}
+        self._tool_schedules = {}
         for _decl in _all_decls:
             if not isinstance(_decl, dict):
                 continue
             _copy = dict(_decl)
-            _copy.setdefault("behavior", "BLOCKING")
+            _name = str(_copy.get("name", ""))
+            _behavior = behavior_for_tool(_name, _copy.get("behavior"))
+            if not supports_async_live_tools(str(LIVE_MODEL)):
+                _behavior = "BLOCKING"
+            _copy["behavior"] = _behavior
             _live_tool_decls.append(_copy)
+            self._tool_behaviors[_name] = _behavior
+            _declared_schedule = (
+                self._action_registry.scheduling(_name)
+                or self._plugin_registry.scheduling(_name)
+            )
+            self._tool_schedules[_name] = scheduling_for_tool(
+                _name, explicit=_declared_schedule, behavior=_behavior
+            )
         sys_prompt = _render_prompt(sys_prompt, {
             "assistant_name": self._asst_name,
             "platform": f"{_platform.system()} {_platform.release()}".strip(),
@@ -1201,10 +1366,9 @@ class JarvisLive:
             return "Screen monitoring could not start because the desktop capture returned no image."
         # The first frame is sent before reporting success. Google Gemini Live's
         # realtime video input is a sequence of JPEG/PNG image blobs (max 1 FPS).
-        async with self._live_input_lock:
-            await self.session.send_realtime_input(
-                video=types.Blob(data=img, mime_type=mime or "image/jpeg")
-            )
+        await self._send_realtime_input(
+            video=types.Blob(data=img, mime_type=mime or "image/jpeg")
+        )
         self._screen_watch_enabled = True
         self.ui.set_access_indicator("screen", True)
         self._screen_watch_task = asyncio.create_task(
@@ -1224,10 +1388,9 @@ class JarvisLive:
                 )
                 if not frame:
                     continue
-                async with self._live_input_lock:
-                    await self.session.send_realtime_input(
-                        video=types.Blob(data=frame, mime_type=mime or "image/jpeg")
-                    )
+                await self._send_realtime_input(
+                    video=types.Blob(data=frame, mime_type=mime or "image/jpeg")
+                )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -1274,6 +1437,10 @@ class JarvisLive:
             active.add("browser")
         if any(k in lowered for k in ("file", "document", "pdf", "spreadsheet", "presentation")):
             active.add("files")
+        if lowered == "desktop_pilot":
+            active.update({"screen", "mouse"})
+            if args.get("literal"):
+                active.add("keyboard")
         if lowered == "computer_control":
             action = str(args.get("action", "")).lower()
             if action in {"type", "smart_type", "hotkey", "press", "clear_field", "paste"}:
@@ -1287,13 +1454,25 @@ class JarvisLive:
         return active
 
     async def _execute_tool(self, fc) -> types.FunctionResponse:
+        name = str(getattr(fc, "name", "") or "")
+        args = dict(getattr(fc, "args", None) or {})
+        access = self._tool_access_indicators(name, args)
+        behavior = self._behavior_for_tool(name)
+        self._tool_started(access, behavior)
+        try:
+            if self._tool_slots is None:
+                return await self._execute_tool_impl(fc, access)
+            async with self._tool_slots:
+                return await self._execute_tool_impl(fc, access)
+        finally:
+            self._tool_finished(access, behavior)
+
+    async def _execute_tool_impl(self, fc, access: set[str]) -> types.FunctionResponse:
         name = fc.name
         args = dict(fc.args or {})
 
-        print(f"[ORI] 🔧 {name}  {args}")
-        access = self._tool_access_indicators(name, args)
-        for indicator in access:
-            self.ui.set_access_indicator(indicator, True)
+        safe_args = "[private]" if name in {"desktop_pilot", "personal_assistant"} else args
+        print(f"[ORI] 🔧 {name}  {safe_args}")
         lowered_name = str(name or "").lower()
         if any(token in lowered_name for token in ("search", "news", "weather", "flight", "research", "browse")):
             activity_state, activity_label = "SEARCHING", "Searching available sources"
@@ -1303,13 +1482,10 @@ class JarvisLive:
             activity_state, activity_label = "ANALYZING SCREEN", "Analyzing the requested view"
         else:
             activity_state, activity_label = "EXECUTING", "Executing a desktop action"
-        self.ui.set_state(activity_state)
+        _is_non_blocking = self._behavior_for_tool(name) == "NON_BLOCKING"
+        if not _is_non_blocking:
+            self.ui.set_state(activity_state)
         self.ui.write_log(f"SYS: {activity_label} — {name}")
-        clear_cancel_request()
-        with self._barge_in_lock:
-            self._barge_in_triggered = False
-        self._active_tool_running = True
-
         if name == "save_memory":
             category = args.get("category", "notes")
             key      = args.get("key", "")
@@ -1319,11 +1495,6 @@ class JarvisLive:
                 print(f"[Memory] 💾 save_memory: {category}/{key} = {value}")
             if not self.ui.muted:
                 self.ui.set_state("LISTENING")
-            for indicator in access:
-                self.ui.set_access_indicator(indicator, False)
-            self._active_tool_running = False
-            with self._barge_in_lock:
-                self._barge_in_triggered = False
             return types.FunctionResponse(
                 id=fc.id, name=name,
                 response={"result": "ok", "silent": True}
@@ -1350,7 +1521,7 @@ class JarvisLive:
                               + "\n".join(f"{i+1}. {t}" for i, t in enumerate(items))
                               ) if items else "I have not changed anything I can undo yet."
                 else:
-                    result = await loop.run_in_executor(None, undo_stack.undo_last)
+                    result = await loop.run_in_executor(self._tool_executor, undo_stack.undo_last)
 
             elif name == "start_screen_watch":
                 result = await self._start_screen_watch()
@@ -1408,18 +1579,18 @@ class JarvisLive:
                 result = "Camera closed."
 
             elif name == "system_status":
-                r = await loop.run_in_executor(None, get_system_status)
+                r = await loop.run_in_executor(self._tool_executor, get_system_status)
                 result = str(r)
 
             elif name == "manage_monitor":
                 action = args.get("action", "").lower().strip()
                 topic  = args.get("topic", "").strip()
                 if action == "add" and topic:
-                    result = await asyncio.to_thread(add_monitor, topic)
+                    result = await loop.run_in_executor(self._tool_executor, add_monitor, topic)
                 elif action == "remove" and topic:
-                    result = await asyncio.to_thread(remove_monitor, topic)
+                    result = await loop.run_in_executor(self._tool_executor, remove_monitor, topic)
                 elif action == "list":
-                    topics = await asyncio.to_thread(list_monitors)
+                    topics = await loop.run_in_executor(self._tool_executor, list_monitors)
                     result = ("Monitoring: " + ", ".join(topics)) if topics else "No topics are being monitored."
                 else:
                     result = "Specify action (add/remove/list) and a topic."
@@ -1430,7 +1601,7 @@ class JarvisLive:
                     await self._save_session_summary()
                     if self.session:
                         try:
-                            await self.session.send_client_content(
+                            await self._send_client_content(
                                 turns={"role": "user", "parts": [{"text": "Say a brief natural goodbye to the user."}]},
                                 turn_complete=True,
                             )
@@ -1445,9 +1616,9 @@ class JarvisLive:
                 # file_processor: fall back to the currently-uploaded file when none is given
                 if name == "file_processor" and not args.get("file_path") and self.ui.current_file:
                     args["file_path"] = self.ui.current_file
-                _ctx = {"player": self.ui, "speak": self.speak,
+                _ctx = {"player": self.ui, "speak": self._report_tool_progress,
                         "response": None, "session_memory": None}
-                r = await loop.run_in_executor(None, lambda: self._action_registry.run(name, args, _ctx))
+                r = await loop.run_in_executor(self._tool_executor, lambda: self._action_registry.run(name, args, _ctx))
                 result = r
                 # web_search: mirror results to the on-screen content panel
                 if (name == "web_search" and r
@@ -1461,25 +1632,26 @@ class JarvisLive:
             else:
                 if self._plugin_registry.has(name):
                     r = await loop.run_in_executor(
-                        None,
+                        self._tool_executor,
                         lambda: self._plugin_registry.run(name, args, player=self.ui, session_memory=None)
                     )
                     result = r
                 else:
                     result = f"Unknown tool: {name}"
 
+        except asyncio.CancelledError:
+            if name == "desktop_pilot":
+                request_cancel_current_action()
+            raise
         except Exception as e:
             result = f"Tool '{name}' failed: {e}"
             traceback.print_exc()
             self.speak_error(name, e)
 
-        self._active_tool_running = False
-        self._action_voice_run = 0
-        self._tool_voice_buffer.clear()
-        for indicator in access:
-            self.ui.set_access_indicator(indicator, False)
-        self.ui.set_state("THINKING")
-        print(f"[ORI] 📤 {name} → {str(result)[:80]}")
+        if not _is_non_blocking:
+            self.ui.set_state("THINKING")
+        preview = "[private]" if name in {"desktop_pilot", "personal_assistant"} else str(result)[:80]
+        print(f"[ORI] 📤 {name} → {preview}")
 
         # A tool that declared itself NON_BLOCKING also says when its answer may
         # re-enter the conversation. Without this the model finishes whatever it
@@ -1487,13 +1659,10 @@ class JarvisLive:
         # something like a phone call already ringing, is exactly the noise the
         # non-blocking call was meant to avoid. Tools that declared nothing get
         # the API default and behave as they always have.
-        _sched = (self._action_registry.scheduling(name)
-                  or self._plugin_registry.scheduling(name))
-        _extra = {"scheduling": _sched} if _sched else {}
+        _sched = self._scheduling_for_tool(name)
         return types.FunctionResponse(
             id=fc.id, name=name,
-            response={"result": result},
-            **_extra
+            response=function_response_payload(result, _sched),
         )
 
     async def _send_realtime(self):
@@ -1504,16 +1673,15 @@ class JarvisLive:
             # mic / phone PCM through the new `audio` field instead. Queue items
             # are {"data": <bytes>, "mime_type": <str>} from _listen_audio and
             # the phone relay.
-            async with self._live_input_lock:
-                await self.session.send_realtime_input(
-                    audio=types.Blob(
-                        data=msg["data"],
-                        mime_type=msg.get("mime_type", "audio/pcm"),
-                    )
+            await self._send_realtime_input(
+                audio=types.Blob(
+                    data=msg["data"],
+                    mime_type=msg.get("mime_type", "audio/pcm"),
                 )
+            )
 
     def _queue_live_mic_audio(self, data: bytes) -> None:
-        """Keep the newest mic audio without leaking QueueFull callback errors."""
+        """Queue microphone PCM in order; never trim normal speech under load."""
         queue = self.out_queue
         if queue is None:
             return
@@ -1524,29 +1692,44 @@ class JarvisLive:
         except asyncio.QueueFull:
             pass
 
-        # The network is behind. Drop the oldest buffered block, not the new
-        # speech, so ORI catches up instead of transcribing seconds-old audio.
+        # The queue is sized for many seconds of audio. Only if the network has
+        # stopped accepting input long enough to fill it do we discard one oldest
+        # frame as a last-resort recovery measure.
         try:
             queue.get_nowait()
-        except asyncio.QueueEmpty:
-            pass
-        try:
             queue.put_nowait(item)
-        except asyncio.QueueFull:
-            return
+        except (asyncio.QueueEmpty, asyncio.QueueFull):
+            pass
         self._mic_queue_drops += 1
         now = time.monotonic()
         if now - self._last_mic_queue_warning >= 15.0:
             self._last_mic_queue_warning = now
             self.ui.write_log(
-                "SYS: Live audio input is arriving faster than the connection can send it. "
-                "Old buffered audio was discarded to keep the conversation responsive."
+                "SYS: Microphone network buffer reached its safety limit; one oldest audio frame was discarded."
             )
 
     async def _listen_audio(self):
         print("[ORI] 🎤 Mic started")
         loop = asyncio.get_event_loop()
+        from core.voice_input import VoiceStream
+        if self._voice_stream is not None:
+            self._voice_stream.closed.set()
+        queue_owner = self.out_queue
+
+        def active():
+            return (self.out_queue is queue_owner and not self.ui.muted and not self._phone_active
+                    and (not self._wake_enabled or self._awake)
+                    and (not self._ptt_enabled or self._ptt_held))
+
+        def enqueue(block):
+            if active():
+                self._queue_live_mic_audio(block)
+
+        stream = self._voice_stream = VoiceStream(
+            lambda block: loop.call_soon_threadsafe(enqueue, block),
+            self.ui.write_log, active)
         last_input_status_log = [0.0]
+        last_input_meter_update = [0.0]
 
         def callback(indata, frames, time_info, status):
             # Sounddevice reports input overflows when the callback cannot keep
@@ -1569,21 +1752,27 @@ class JarvisLive:
             # waiting for its wake phrase. Never let the quiet PC mic overwrite
             # the real output envelope while ORI is speaking.
             if not jarvis_speaking:
-                try:
-                    is_open = not self.ui.muted and not self._phone_active
-                    input_level = _pcm_level(indata) if is_open else 0.0
-                    input_spectrum = _pcm_spectrum(indata, SEND_SAMPLE_RATE) if is_open else [0.0] * 64
-                    self.ui.set_audio_level(input_level)
-                    self.ui.set_audio_spectrum(input_spectrum, "input")
-                    dashboard = self._dashboard
-                    if dashboard is not None:
-                        loop.call_soon_threadsafe(
-                            lambda level=input_level, bands=input_spectrum, dash=dashboard: asyncio.create_task(
-                                dash.broadcast({"type": "audio_level", "source": "input", "level": level, "spectrum": bands}, remember=False)
+                # The input HUD is visual feedback, not part of the audio path.
+                # 10 updates/second are smooth enough and keep FFT + dashboard
+                # work from eating CPU on low-power machines.
+                meter_now = time.monotonic()
+                if meter_now - last_input_meter_update[0] >= 0.10:
+                    last_input_meter_update[0] = meter_now
+                    try:
+                        is_open = not self.ui.muted and not self._phone_active
+                        input_level = _pcm_level(indata) if is_open else 0.0
+                        input_spectrum = _pcm_spectrum(indata, SEND_SAMPLE_RATE) if is_open else [0.0] * 64
+                        self.ui.set_audio_level(input_level)
+                        self.ui.set_audio_spectrum(input_spectrum, "input")
+                        dashboard = self._dashboard
+                        if dashboard is not None:
+                            loop.call_soon_threadsafe(
+                                lambda level=input_level, bands=input_spectrum, dash=dashboard: asyncio.create_task(
+                                    dash.broadcast({"type": "audio_level", "source": "input", "level": level, "spectrum": bands}, remember=False)
+                                )
                             )
-                        )
-                except Exception:
-                    pass
+                    except Exception:
+                        pass
 
             # ── Wake-word gate ───────────────────────────────────────────────
             # While asleep, the mic audio NEVER goes to Gemini (nothing is
@@ -1694,50 +1883,65 @@ class JarvisLive:
             
             if not self.ui.muted and not self._phone_active:
                 data = indata.tobytes()
-                loop.call_soon_threadsafe(self._queue_live_mic_audio, data)
+                stream.push(data)
 
-        try:
-            def _open_mic(dev):
-                return sd.InputStream(
-                    samplerate=SEND_SAMPLE_RATE,
-                    channels=CHANNELS,
-                    dtype="int16",
-                    blocksize=CHUNK_SIZE,
-                    device=dev,
-                    callback=callback,
-                )
+        def _open_mic(dev):
+            return sd.InputStream(
+                samplerate=SEND_SAMPLE_RATE,
+                channels=CHANNELS,
+                dtype="int16",
+                blocksize=CHUNK_SIZE,
+                device=dev,
+                callback=callback,
+            )
 
-            # Which microphone. resolve() returns None for "system default" and
-            # for a saved device that is no longer present — so a headset
-            # unplugged since the last run falls back to the built-in mic
-            # instead of raising on startup and taking the session with it.
-            _mic_name = get_input_device()
-            _mic_dev  = audio_devices.resolve(_mic_name, "input")
-            if _mic_dev is not None:
-                print(f"[ORI] 🎤 Input device: {_mic_name}")
+        # Resolve the selected microphone once. If it vanishes later, retry it
+        # and fall back to the Windows default without tearing down Live.
+        _mic_name = get_input_device()
+        _mic_dev = audio_devices.resolve(_mic_name, "input")
+        if _mic_dev is not None:
+            print(f"[ORI] 🎤 Input device: {_mic_name}")
+        retry_delay = 1.0
+        while True:
             try:
-                _mic_stream = _open_mic(_mic_dev)
-            except Exception as _e:
-                # A device the picker listed but the driver will not open right
-                # now — exclusive mode, a webcam already in use, a virtual mic
-                # whose source went away. Chosen hardware failing must never
-                # mean the assistant cannot hear at all.
-                if _mic_dev is None:
-                    raise
-                print(f"[ORI] ⚠️  Mic '{_mic_name}' failed: {_e} — using default")
-                self.ui.write_log(
-                    f"SYS: Microphone '{_mic_name}' unavailable — using system default."
-                )
-                _mic_stream = _open_mic(None)
+                try:
+                    _mic_stream = _open_mic(_mic_dev)
+                except Exception as _e:
+                    if _mic_dev is None:
+                        raise
+                    print(f"[ORI] ⚠️ Mic '{_mic_name}' failed: {_e} — using default")
+                    self.ui.write_log(
+                        f"SYS: Microphone '{_mic_name}' unavailable — using system default."
+                    )
+                    _mic_stream = _open_mic(None)
 
-            with _mic_stream:
-                print("[ORI] 🎤 Mic stream open")
-                self.ui.set_access_indicator("mic", not self.ui.muted)
-                while True:
-                    await asyncio.sleep(0.1)
-        except Exception as e:
-            print(f"[ORI] ❌ Mic: {e}")
-            raise
+                with _mic_stream:
+                    print("[ORI] 🎤 Mic stream open")
+                    self.ui.set_access_indicator("mic", not self.ui.muted)
+                    retry_delay = 1.0
+                    while True:
+                        await asyncio.sleep(0.25)
+                        if not _mic_stream.active:
+                            raise RuntimeError("Microphone stream stopped unexpectedly.")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.ui.set_access_indicator("mic", False)
+                now = time.monotonic()
+                if now - last_input_status_log[0] >= 10.0:
+                    last_input_status_log[0] = now
+                    self.ui.write_log(
+                        f"SYS: Microphone disconnected or stopped ({type(exc).__name__}). Retrying…"
+                    )
+                # Discard stale user audio so it is never sent seconds late.
+                if self.out_queue is not None:
+                    while not self.out_queue.empty():
+                        try:
+                            self.out_queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                await asyncio.sleep(retry_delay)
+                retry_delay = min(10.0, retry_delay * 2.0)
 
     async def _flush_pending_vision(self) -> bool:
         """Send a captured frame immediately after its tool response.
@@ -1763,7 +1967,7 @@ class JarvisLive:
         # screen captures without inferring the source from visual content.
         src = ("[IMAGE SOURCE: WEBCAM]" if angle == "camera"
                else "[IMAGE SOURCE: SCREEN CAPTURE]")
-        await self.session.send_client_content(
+        await self._send_client_content(
             turns={"role": "user", "parts": [
                 {"inline_data": {"mime_type": mime_t, "data": b64}},
                 {"text": f"{src}\n\n{question}"},
@@ -1783,6 +1987,18 @@ class JarvisLive:
         else:
             self._vision_busy = False
         return True
+
+    async def _queue_audio_output(self, audio_bytes: bytes, generation: int) -> bool:
+        """Queue every speech sample in order, applying backpressure instead of clipping words."""
+        queue = self.audio_in_queue
+        if queue is None or not audio_bytes:
+            return True
+        return await enqueue_audio_bytes(
+            queue,
+            audio_bytes,
+            chunk_bytes=2400,  # about 50 ms of mono 24 kHz int16 PCM
+            is_current=lambda: self._audio_generation == generation,
+        )
 
     async def _receive_audio(self):
         print("[ORI] 👂 Recv started")
@@ -1805,32 +2021,36 @@ class JarvisLive:
                                 print("[ORI] 🔗 Session resumption armed")
                             self._resume_handle = _sru.new_handle
 
-                    if response.data:
-                        if self._interrupted:
-                            pass  # discard: interrupted
-                        else:
-                            if self._turn_done_event and self._turn_done_event.is_set():
-                                self._turn_done_event.clear()
-                            # Split into ~50 ms chunks so interrupt() stops audio within 50 ms
-                            # (24000 Hz × 2 bytes/sample × 0.05 s = 2400 bytes per slice)
-                            _audio_data = response.data
-                            _SLICE = 2400
-                            for _i in range(0, len(_audio_data), _SLICE):
-                                self.audio_in_queue.put_nowait(_audio_data[_i : _i + _SLICE])
-
                     if response.server_content:
                         sc = response.server_content
 
+                        # Gemini can interrupt a spoken turn when the user starts
+                        # talking. Flush every not-yet-played sample immediately;
+                        # otherwise old output continues over the new response and
+                        # sounds doubled or chopped. The server event may itself
+                        # contain the final stale audio part, so it is not enqueued.
+                        if getattr(sc, "interrupted", False):
+                            self._audio_generation += 1
+                            self._drain_audio_output_queue()
+                            out_buf.clear()
+
+                        if not self._interrupted and not getattr(sc, "interrupted", False):
+                            if self._turn_done_event and self._turn_done_event.is_set():
+                                self._turn_done_event.clear()
+                            generation = self._audio_generation
+                            for audio_part in extract_audio_parts(sc):
+                                if not await self._queue_audio_output(audio_part, generation):
+                                    break
+
                         if sc.output_transcription and sc.output_transcription.text:
                             txt = _clean_transcript(sc.output_transcription.text)
-                            # Tool turns may repeat the transcript tail; de-duplicate it.
-                            if txt and not _is_repeat_chunk(txt, out_buf):
-                                out_buf.append(txt)
+                            if txt:
+                                append_transcript_fragment(out_buf, txt)
 
                         if sc.input_transcription and sc.input_transcription.text:
                             txt = _clean_transcript(sc.input_transcription.text)
                             if txt:
-                                in_buf.append(txt)
+                                append_transcript_fragment(in_buf, txt)
                                 self._last_user_speech = time.monotonic()
 
                         if sc.turn_complete:
@@ -1849,7 +2069,8 @@ class JarvisLive:
                             if full_in:
                                 self._last_out_logged = ""   # new exchange
                                 self.ui.write_log(f"You: {full_in}")
-                                self._session_log.append(f"User: {full_in}")
+                                companion.log_turn("user", full_in)
+                                self._append_session_log(f"User: {full_in}")
                                 if self._dashboard:
                                     asyncio.create_task(self._dashboard.broadcast({
                                         "type": "log", "speaker": "user",
@@ -1868,7 +2089,8 @@ class JarvisLive:
                             if full_out:
                                 self._last_out_logged = full_out
                                 self.ui.write_log(f"{self._asst_name}: {full_out}")
-                                self._session_log.append(f"{self._asst_name}: {full_out}")
+                                companion.log_turn("assistant", full_out)
+                                self._append_session_log(f"{self._asst_name}: {full_out}")
                                 if self._dashboard:
                                     asyncio.create_task(self._dashboard.broadcast({
                                         "type": "log", "speaker": "ori",
@@ -1889,15 +2111,32 @@ class JarvisLive:
                                 asyncio.create_task(_cam_close())
 
                     if response.tool_call:
-                        fn_responses = []
-                        for fc in response.tool_call.function_calls:
+                        blocking_responses = []
+                        call_session = self.session
+                        calls = response.tool_call.function_calls
+                        mixed_pilot = len(calls) > 1 and any(c.name == "desktop_pilot" for c in calls)
+                        for fc in calls:
+                            if mixed_pilot:
+                                blocking_responses.append(types.FunctionResponse(
+                                    id=fc.id, name=fc.name,
+                                    response={"result": "No action taken. Request Pilot alone in its own turn."},
+                                ))
+                                continue
                             print(f"[ORI] 📞 {fc.name}")
-                            fr = await self._execute_tool(fc)
-                            fn_responses.append(fr)
-                        await self.session.send_tool_response(
-                            function_responses=fn_responses
-                        )
-                        await self._flush_pending_vision()
+                            if self._behavior_for_tool(fc.name) == "NON_BLOCKING":
+                                group = self._tool_task_group
+                                if group is not None:
+                                    group.create_task(
+                                        self._complete_background_tool_call(fc, call_session),
+                                        name=f"ori-tool-{fc.name}",
+                                    )
+                                    continue
+                            blocking_responses.append(await self._execute_tool(fc))
+                        if blocking_responses:
+                            await self._send_tool_response(
+                                blocking_responses, session=call_session
+                            )
+                            await self._flush_pending_vision()
         except Exception as e:
             print(f"[ORI] ❌ Recv: {e}")
             traceback.print_exc()
@@ -1905,6 +2144,7 @@ class JarvisLive:
 
     async def _play_audio(self):
         print("[ORI] 🔊 Play started")
+        voice_leveler = VoiceLeveler(sample_rate=RECEIVE_SAMPLE_RATE)
 
         _spk_name = get_output_device()
         _spk_dev  = audio_devices.resolve(_spk_name, "output")
@@ -1984,6 +2224,9 @@ class JarvisLive:
                     max_wait_seconds=max_wait,
                 )
                 self._audio_output_primed = True
+                # Stabilise speech loudness with a bounded, stateful leveler.
+                # Echo cancellation observes the exact processed PCM sent to speakers.
+                batch = voice_leveler.process(batch)
 
                 # Feed the same waveform from the actual PCM being sent to speakers.
                 # The HUD uses a loudness envelope to animate the signal waveform.
@@ -2004,7 +2247,7 @@ class JarvisLive:
                     pass
 
                 try:
-                    await asyncio.to_thread(stream.write, batch)
+                    await asyncio.get_running_loop().run_in_executor(self._audio_executor, stream.write, batch)
                 except sd.PortAudioError as exc:
                     now = time.monotonic()
                     detail = str(exc)
@@ -2014,9 +2257,29 @@ class JarvisLive:
                             f"SYS: Speaker output reported an audio-buffer/device error: {detail[:180]}"
                         )
                     if "underflow" in detail.lower() or getattr(exc, "code", None) == -9980:
-                        # PortAudio can report a buffer underflow while keeping
-                        # the output stream usable. Continue receiving audio;
-                        # do not tear down the whole Gemini Live session.
+                        # The previous path discarded the current speech batch.
+                        # Reopen the endpoint and retry this batch once instead.
+                        try:
+                            stream.stop()
+                            stream.close()
+                        except Exception:
+                            pass
+                        try:
+                            stream = _open_spk(_spk_dev)
+                            await asyncio.get_running_loop().run_in_executor(
+                                self._audio_executor, stream.write, batch
+                            )
+                        except Exception:
+                            try:
+                                stream = _open_spk(None)
+                                await asyncio.get_running_loop().run_in_executor(
+                                    self._audio_executor, stream.write, batch
+                                )
+                            except Exception as fallback_exc:
+                                self.ui.write_log(
+                                    f"SYS: Speaker recovery could not replay one audio batch: "
+                                    f"{type(fallback_exc).__name__}. Continuing with the next chunk."
+                                )
                         continue
                     try:
                         stream.stop()
@@ -2027,17 +2290,43 @@ class JarvisLive:
                         stream = _open_spk(_spk_dev)
                     except Exception:
                         stream = _open_spk(None)
-                    await asyncio.to_thread(stream.write, batch)
+                    await asyncio.get_running_loop().run_in_executor(self._audio_executor, stream.write, batch)
                 except (RuntimeError, asyncio.CancelledError):
                     break   # executor shutting down — exit cleanly
+                except Exception as exc:
+                    now = time.monotonic()
+                    if now - self._last_audio_warning >= 15.0:
+                        self._last_audio_warning = now
+                        self.ui.write_log(
+                            f"SYS: Speaker stream interrupted ({type(exc).__name__}). Reopening audio output…"
+                        )
+                    try:
+                        stream.stop()
+                        stream.close()
+                    except Exception:
+                        pass
+                    try:
+                        stream = _open_spk(_spk_dev)
+                    except Exception:
+                        try:
+                            stream = _open_spk(None)
+                        except Exception as reopen_exc:
+                            self.ui.write_log(
+                                f"ERR: Speaker output could not restart ({type(reopen_exc).__name__})."
+                            )
+                            await asyncio.sleep(1.0)
+                            break
         except Exception as e:
             print(f"[ORI] ❌ Play: {e}")
             raise
         finally:
             self.set_speaking(False)
             self.ui.set_access_indicator("speaker", False)
-            stream.stop()
-            stream.close()
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:
+                pass
 
     # ── Morning briefing ────────────────────────────────────────────────────────
 
@@ -2100,7 +2389,7 @@ class JarvisLive:
         if self._turn_done_event:
             self._turn_done_event.clear()
 
-        await self.session.send_client_content(
+        await self._send_client_content(
             turns={"role": "user", "parts": [{"text": p1}]},
             turn_complete=True,
         )
@@ -2163,7 +2452,7 @@ class JarvisLive:
                         f"Let the user know briefly.{lang_str}"
                     )
 
-                await self.session.send_client_content(
+                await self._send_client_content(
                     turns={"role": "user", "parts": [{"text": p2}]},
                     turn_complete=True,
                 )
@@ -2220,7 +2509,7 @@ class JarvisLive:
             if speaking or (time.monotonic() - self._last_user_speech) < 10:
                 continue
             try:
-                await self.session.send_client_content(
+                await self._send_client_content(
                     turns={"role": "user", "parts": [{"text": alert}]},
                     turn_complete=True,
                 )
@@ -2250,7 +2539,7 @@ class JarvisLive:
                                 f"Inform the user about this development naturally in {lang}. "
                                 "One brief sentence only."
                             )
-                            await self.session.send_client_content(
+                            await self._send_client_content(
                                 turns={"role": "user", "parts": [{"text": msg}]},
                                 turn_complete=True,
                             )
@@ -2286,14 +2575,14 @@ class JarvisLive:
 
             try:
                 memory       = await asyncio.to_thread(load_memory)
-                monitors     = await asyncio.to_thread(list_monitors)
+                monitors     = await asyncio.get_running_loop().run_in_executor(self._tool_executor, list_monitors)
                 recent_turns = self._session_log[-8:] if self._session_log else []
                 prompt = self._proactive.build_prompt(
                     memory       = memory,
                     monitors     = monitors or None,
                     recent_turns = recent_turns or None,
                 )
-                await self.session.send_client_content(
+                await self._send_client_content(
                     turns={"role": "user", "parts": [{"text": prompt}]},
                     turn_complete=True,
                 )
@@ -2311,6 +2600,10 @@ class JarvisLive:
                 chunk = await asyncio.wait_for(q.get(), timeout=1.0)
             except asyncio.TimeoutError:
                 # No audio for 1 s → phone mic inactive, give PC mic back
+                self._phone_active = False
+                continue
+            if companion.settings().get("voice_filter"):
+                # Do not bypass the PC speaker filter with raw remote microphone chunks.
                 self._phone_active = False
                 continue
             self._phone_active = True   # phone is streaming — silence PC mic
@@ -2353,7 +2646,7 @@ class JarvisLive:
                     "other phone data or applications. Answer the user's request naturally.\n\n"
                     + prompt
                 )
-                await self.session.send_client_content(
+                await self._send_client_content(
                     turns={"role": "user", "parts": [
                         {"inline_data": {"mime_type": item.get("mime_type", "image/jpeg"), "data": encoded}},
                         {"text": request_text},
@@ -2394,7 +2687,7 @@ class JarvisLive:
                     # has no desktop WAKE button — so it wakes ORI if asleep.
                     if self._wake_enabled and not self._awake:
                         self.wake(reason="remote command")
-                    await self.session.send_client_content(
+                    await self._send_client_content(
                         turns={"role": "user", "parts": [{"text": text}]},
                         turn_complete=True,
                     )
@@ -2409,9 +2702,20 @@ class JarvisLive:
 
     # ── main loop ───────────────────────────────────────────────────────────
 
+    def shutdown(self) -> None:
+        """Release dedicated worker pools on normal application exit."""
+        if self._voice_stream:
+            self._voice_stream.closed.set()
+        for executor in (self._tool_executor, self._audio_executor):
+            try:
+                executor.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+
     async def run(self):
         self._loop = asyncio.get_event_loop()
         self._reconnect_event = asyncio.Event()
+        self._tool_slots = asyncio.Semaphore(4)
 
         # ── Wire the shared core services to the interface ───────────────────
         # The confirmation gate is useless without a way to ask, and a memory
@@ -2482,6 +2786,7 @@ class JarvisLive:
 
                 # Fresh client on every reconnect — avoids stale HTTP session state.
                 # Gemini 3.8 Live uses the stable model ID with the v1beta Live API.
+                # The async-tool policy is enabled only on compatible Live models.
                 client = genai.Client(
                     api_key=_get_api_key(),
                     http_options={"api_version": "v1beta"}
@@ -2492,10 +2797,13 @@ class JarvisLive:
                     asyncio.TaskGroup() as tg,
                 ):
                     self.session          = session
-                    self.audio_in_queue   = asyncio.Queue()
-                    self.out_queue        = asyncio.Queue(maxsize=80)
+                    self._tool_task_group = tg
+                    self._tool_session    = session
+                    self.audio_in_queue   = asyncio.Queue(maxsize=240)  # up to ~12 seconds; no normal speech chunk dropping
+                    self.out_queue        = asyncio.Queue(maxsize=250)  # ~16 seconds of mic PCM before emergency overflow handling
                     self._turn_done_event = asyncio.Event()
                     self._audio_output_primed = False
+                    self._audio_generation += 1
 
                     # Reset transient state that must not carry over from a previous session
                     self._pending_vision       = None
@@ -2677,6 +2985,8 @@ class JarvisLive:
                     self._conn_backoff = 3
             finally:
                 self.session = None
+                self._tool_task_group = None
+                self._tool_session = None
                 # Only save if there was a real conversation (≥3 turns)
                 if len(self._session_log) >= 3:
                     asyncio.create_task(self._save_session_summary())
@@ -2745,14 +3055,8 @@ def _ensure_first_run_config() -> None:
 
 
 def _selected_runtime_mode() -> str:
-    """Use Gemini Live for the supported ORI experience.
-
-    Older builds persisted ``assistant_mode=local``. That value must not silently
-    disable microphone input, tool calling, or desktop actions after an update.
-    Local LLM code remains in the source for optional development, but this release
-    selects the tool-enabled cloud runtime as its active path.
-    """
-    return "cloud"
+    # Only the new explicit switch enables local mode. Ignore legacy preview flags.
+    return "local" if companion.settings().get("offline") else "cloud"
 
 
 def _mark_update_startup_ready() -> None:
@@ -2782,6 +3086,16 @@ def _mark_update_startup_ready() -> None:
         print(f"[ORI] Update startup marker could not be written: {type(exc).__name__}: {exc}")
 
 
+def _arm_exit_watchdog(grace_seconds: float) -> None:
+    """Hard-exit if normal interpreter shutdown has not finished in time."""
+    def _force_exit() -> None:
+        time.sleep(max(1.0, float(grace_seconds)))
+        log_diagnostic("Normal shutdown did not finish; forcing process exit.")
+        os._exit(0)
+
+    threading.Thread(target=_force_exit, name="ori-exit-watchdog", daemon=True).start()
+
+
 def main():
     # Keep a durable local record of Python/thread failures and fatal native
     # exceptions. This is especially useful for Qt Multimedia driver crashes,
@@ -2789,9 +3103,27 @@ def main():
     install_crash_diagnostics(APP_DATA_DIR / "logs")
     _ensure_first_run_config()
     ui = JarvisUI()  # The central HUD is a waveform-only audio signal display.
+    if sys.platform == "win32":
+        from core.pilot_panel import PilotPanel
+        ui.pilot_panel = PilotPanel()
+
+    ui.assistant_stop = threading.Event()
+    ui._app.aboutToQuit.connect(ui.assistant_stop.set)
+
+    def services():
+        if companion.settings().get("daily"):
+            today = datetime.now().date().isoformat()
+            if companion.settings().get("last_brief") != today:
+                try:
+                    ui.show_content("ORI · MORNING BRIEF", companion.summary("brief"))
+                    companion.save_settings(last_brief=today)
+                except Exception:
+                    ui.write_log("SYS: Morning brief unavailable.")
+        companion.telegram_worker(ui.assistant_stop, ui.write_log)
 
     def runner():
         ui.wait_for_api_key()
+        threading.Thread(target=services, daemon=True, name="ori-services").start()
         try:
             if _selected_runtime_mode() == "local":
                 from core.local_runtime import LocalAssistantRuntime
@@ -2799,7 +3131,10 @@ def main():
                 runtime.start()
                 return
             assistant = JarvisLive(ui)
-            asyncio.run(assistant.run())
+            try:
+                asyncio.run(assistant.run())
+            finally:
+                assistant.shutdown()
         except KeyboardInterrupt:
             print("\n🔴 Shutting down...")
         except Exception as exc:
@@ -2809,8 +3144,14 @@ def main():
             ui.write_log("ERR: " + message)
 
     threading.Thread(target=runner, daemon=True, name="ori-runtime").start()
-    threading.Timer(1.0, _mark_update_startup_ready).start()
+    startup_timer = threading.Timer(1.0, _mark_update_startup_ready)
+    startup_timer.daemon = True
+    startup_timer.start()
     ui.root.mainloop()
+    # The window is closed. Do not let a lingering worker thread or a native
+    # audio/media teardown keep a "ghost" ORI.exe alive: that blocks the
+    # installer/updater, which must replace files ORI.exe has open.
+    _arm_exit_watchdog(8.0)
 
 if __name__ == "__main__":
     main()

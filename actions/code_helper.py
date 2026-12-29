@@ -2,8 +2,9 @@ import subprocess
 import sys
 import json
 import re
-import time
+import tempfile
 from pathlib import Path
+from core.app_paths import get_config_dir
 
 
 def get_base_dir():
@@ -12,7 +13,7 @@ def get_base_dir():
     return Path(__file__).resolve().parent.parent
 
 BASE_DIR           = get_base_dir()
-API_CONFIG_PATH    = BASE_DIR / "config" / "api_keys.json"
+API_CONFIG_PATH    = get_config_dir() / "api_keys.json"
 DESKTOP            = Path.home() / "Desktop"
 MAX_BUILD_ATTEMPTS = 3
 # Model choice lives in core/gemini.py, and so does the timeout and the
@@ -98,9 +99,18 @@ def _has_error(output: str) -> bool:
 
 
 def _take_screenshot() -> Path | None:
+    """Capture into the temp directory, never onto the user's Desktop.
+
+    Screen-debug captures are transient analysis inputs. A debug run used to
+    leave ``jarvis_debug_*.png`` files on the Desktop forever if the request
+    failed before cleanup.
+    """
     try:
         import pyautogui
-        screenshot_path = Path.home() / "Desktop" / f"jarvis_debug_{int(time.time())}.png"
+        with tempfile.NamedTemporaryFile(
+            prefix="ori-debug-", suffix=".png", delete=False
+        ) as handle:
+            screenshot_path = Path(handle.name)
         screenshot = pyautogui.screenshot()
         screenshot.save(str(screenshot_path))
         print(f"[Code] 📸 Screenshot: {screenshot_path}")
@@ -108,11 +118,6 @@ def _take_screenshot() -> Path | None:
     except Exception as e:
         print(f"[Code] ⚠️ Screenshot failed: {e}")
         return None
-
-
-def _image_to_base64(path: Path) -> str:
-    import base64
-    return base64.b64encode(path.read_bytes()).decode("utf-8")
 
 
 _VALID_INTENTS = {"write", "edit", "explain", "run", "build", "screen_debug", "optimize"}
@@ -463,8 +468,7 @@ def _screen_debug_action(description, file_path, player, speak=None) -> str:
     try:
         from google.genai import types
 
-        image_bytes  = screenshot_path.read_bytes()
-        image_base64 = _image_to_base64(screenshot_path)
+        image_bytes = screenshot_path.read_bytes()
 
         user_question = description or "What error or problem do you see on the screen? How can it be fixed?"
 
@@ -494,15 +498,9 @@ Be specific and actionable. If you see an error message, quote it exactly."""
             return "Sir, I couldn't reach Gemini to analyse that screenshot."
 
         analysis = (response.text or "").strip()
-        print(f"[Code] ✅ Screen analysis complete")
-
-        try:
-            screenshot_path.unlink()
-        except Exception:
-            pass
+        print("[Code] ✅ Screen analysis complete")
 
         if file_path and file_content:
-
             code_match = re.search(r"```[a-zA-Z]*\n(.*?)```", analysis, re.DOTALL)
             if code_match:
                 fixed_code = code_match.group(1).strip()
@@ -514,12 +512,13 @@ Be specific and actionable. If you see an error message, quote it exactly."""
         return analysis
 
     except Exception as e:
-
-        try:
-            screenshot_path.unlink()
-        except Exception:
-            pass
         return f"Screen analysis failed: {e}"
+    finally:
+        # One cleanup path, including early returns and provider failures.
+        try:
+            screenshot_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def code_helper(

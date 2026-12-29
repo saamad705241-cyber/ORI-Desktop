@@ -4,12 +4,13 @@ import json
 import math
 import os
 import platform
-import random
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
+from types import MappingProxyType
+from typing import ClassVar, Mapping
 
 import psutil
 
@@ -27,14 +28,13 @@ else:
 os.environ.setdefault("QT_LOGGING_RULES", "qt.multimedia.*=false")
 
 from PyQt6.QtCore import (
-    QEasingCurve, QLineF, QMimeData, QObject, QParallelAnimationGroup, QPointF,
-    QPoint, QPropertyAnimation, QRect, QRectF, QSize, QSizeF, Qt, QTimer,
-    QUrl, pyqtSignal,
+    QPointF, QRectF,
+    QSize, QSizeF, Qt, QTimer, QUrl, pyqtSignal,
 )
 from PyQt6.QtGui import (
     QBrush, QColor, QConicalGradient, QDragEnterEvent, QDropEvent, QFont,
-    QFontDatabase, QKeySequence, QLinearGradient, QPainter, QPainterPath,
-    QPen, QPixmap, QRadialGradient, QShortcut, QIcon, QDesktopServices,
+    QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut, QIcon,
+    QDesktopServices,
 )
 # Video playback for the HUD. Part of PyQt6, so it costs no new dependency —
 # but the multimedia plugins are a separate piece of the Qt install and can be
@@ -51,13 +51,13 @@ except Exception as _e:            # noqa: BLE001 - reported, never fatal
 
 from core.app_paths import get_app_data_dir
 from core.crash_diagnostics import log_diagnostic
-from core.media_sync import audio_sync_action
+from core.media_sync import SplitStreamSync, PlaybackProgressWatchdog
 
 from PyQt6.QtWidgets import (
     QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QMainWindow, QPushButton, QScrollArea, QSizePolicy, QSplitter,
-    QGraphicsScene, QGraphicsView,
-    QStackedWidget, QTextEdit, QVBoxLayout, QWidget, QProgressBar, QCheckBox,
+    QMainWindow, QPushButton, QScrollArea, QSizePolicy,
+    QSplitter, QGraphicsScene, QGraphicsView,
+    QStackedWidget, QTextEdit, QVBoxLayout, QWidget, QProgressBar,
     QMessageBox,
 )
 
@@ -239,6 +239,10 @@ class _SysMetrics:
         self.net = 0.0
         self.net_rx_mbps = 0.0
         self.net_tx_mbps = 0.0
+        # Raw byte rates are what a person actually understands next to a
+        # file size ("12.4 MB/s"); the bit rates above stay for compatibility.
+        self.net_rx_bps = 0.0
+        self.net_tx_bps = 0.0
         self.gpu = -1.0
         self.tmp = -1.0
         self.disk_percent = -1.0
@@ -247,11 +251,20 @@ class _SysMetrics:
         self.disk_free_gb = None
         self.disk_read_mbps = 0.0
         self.disk_write_mbps = 0.0
+        # Task-Manager-style active time: the percentage of the sample
+        # interval during which the physical disk was busy, not the amount of
+        # the volume that happens to be full.
+        self.disk_active_percent = -1.0
         self.disk_path = _system_disk_root()
         self._lock = threading.Lock()
         self._last_net = psutil.net_io_counters()
         self._last_disk_io = psutil.disk_io_counters()
         self._last_net_t = time.time()
+        self._last_disk_t = self._last_net_t
+        self._disk_active_tick = 0
+        self._wmi_disk_conn = None
+        self._wmi_disk_ok = None
+        self._wmi_disk_value = -1.0
         self._running = True
         # Probe caches — GPU (NVML) and temperature (WMI) are the expensive
         # queries; initialise their handles once and reuse them instead of
@@ -269,6 +282,8 @@ class _SysMetrics:
         self._lhwmi_conn = None       # LibreHardwareMonitor WMI, if user runs it
         self._lhwmi_ok = None
         self._lhwmi_last_probe = 0.0
+        self._temp_provider = None
+        self._temp_sensor = None
         t = threading.Thread(target=self._loop, daemon=True)
         t.start()
 
@@ -303,6 +318,7 @@ class _SysMetrics:
         disk_free_gb = self.disk_free_gb
         disk_read_mbps = self.disk_read_mbps
         disk_write_mbps = self.disk_write_mbps
+        disk_active_percent = self.disk_active_percent
         try:
             usage = psutil.disk_usage(self.disk_path)
             disk_percent = float(usage.percent)
@@ -311,6 +327,7 @@ class _SysMetrics:
             disk_free_gb = usage.free / (1024 ** 3)
         except Exception:
             pass
+        disk_io = None
         try:
             disk_io = psutil.disk_io_counters()
             if dt > 0 and disk_io is not None and self._last_disk_io is not None:
@@ -318,9 +335,13 @@ class _SysMetrics:
                 write_bytes = max(0, disk_io.write_bytes - self._last_disk_io.write_bytes)
                 disk_read_mbps = read_bytes / dt / (1024 ** 2)
                 disk_write_mbps = write_bytes / dt / (1024 ** 2)
-            self._last_disk_io = disk_io
         except Exception:
-            pass
+            disk_io = None
+        try:
+            disk_active_percent = self._disk_active_percent(dt, disk_io)
+        except Exception:
+            disk_active_percent = -1.0
+        self._last_disk_io = disk_io
 
         # GPU and temperature change slowly and are the most expensive probes
         # (NVML / WMI) — refresh them every 3rd cycle (~6 s) instead of every
@@ -339,6 +360,8 @@ class _SysMetrics:
             self.net = net
             self.net_rx_mbps = net_rx_mbps
             self.net_tx_mbps = net_tx_mbps
+            self.net_rx_bps = recv_bps
+            self.net_tx_bps = sent_bps
             self.gpu = gpu
             self.tmp = tmp
             self.disk_percent = disk_percent
@@ -347,6 +370,65 @@ class _SysMetrics:
             self.disk_free_gb = disk_free_gb
             self.disk_read_mbps = disk_read_mbps
             self.disk_write_mbps = disk_write_mbps
+            self.disk_active_percent = disk_active_percent
+
+    def _disk_active_percent(self, dt: float, disk_io) -> float:
+        """Percentage of the interval the physical disk spent busy.
+
+        Windows exposes this directly through the PerfDisk counter (the same
+        source Task Manager uses). The counter query is not free, so it is
+        sampled every third cycle and the previous value is reused in between.
+        When WMI is unavailable, cumulative read/write service times from
+        psutil give a sound fallback on every platform.
+        """
+        self._disk_active_tick = (self._disk_active_tick + 1) % 3
+        if _OS == "Windows" and self._wmi_disk_ok is not False:
+            if self._disk_active_tick == 0 or self._wmi_disk_value < 0:
+                try:
+                    if self._wmi_disk_conn is None:
+                        import wmi  # type: ignore
+                        self._wmi_disk_conn = wmi.WMI()
+                    samples = (
+                        self._wmi_disk_conn
+                        .Win32_PerfFormattedData_PerfDisk_PhysicalDisk()
+                    )
+                    total = next(
+                        (item for item in (samples or [])
+                         if str(getattr(item, "Name", "")).strip().lower() == "_total"),
+                        None,
+                    )
+                    if total is not None:
+                        value = float(getattr(total, "PercentDiskTime", 0) or 0)
+                        self._wmi_disk_value = max(0.0, min(100.0, value))
+                        self._wmi_disk_ok = True
+                    else:
+                        self._wmi_disk_ok = False
+                except Exception:
+                    self._wmi_disk_ok = False
+            if self._wmi_disk_ok:
+                return float(self._wmi_disk_value)
+
+        # Fallback: read_time/write_time are cumulative milliseconds the
+        # device spent servicing requests. Taking the larger of the two avoids
+        # double-counting overlapping reads and writes.
+        if (
+            dt > 0
+            and disk_io is not None
+            and self._last_disk_io is not None
+            and hasattr(disk_io, "read_time")
+            and hasattr(disk_io, "write_time")
+        ):
+            read_ms = max(
+                0, int(getattr(disk_io, "read_time", 0) or 0)
+                - int(getattr(self._last_disk_io, "read_time", 0) or 0),
+            )
+            write_ms = max(
+                0, int(getattr(disk_io, "write_time", 0) or 0)
+                - int(getattr(self._last_disk_io, "write_time", 0) or 0),
+            )
+            busy_ms = max(read_ms, write_ms)
+            return max(0.0, min(100.0, busy_ms / (dt * 1000.0) * 100.0))
+        return -1.0
 
     def _get_gpu(self) -> float:
         # pynvml — subprocess-free; initialise once and reuse the handle.
@@ -427,16 +509,19 @@ class _SysMetrics:
         return -1.0
 
     def _get_temp(self) -> float:
-        # Share the same sensor resolver used by hardware_inventory.
+        # Prefer CPU temperature; fall back to NVIDIA/LHM GPU temperature when
+        # this machine does not expose a usable CPU sensor.
         try:
-            from core.hardware_sensors import get_cpu_temperature
-            reading = get_cpu_temperature()
+            from core.hardware_sensors import get_system_temperature
+            reading = get_system_temperature()
             if reading and reading.get("temperature_c") is not None:
-                self._cpu_temp_provider = str(reading.get("provider") or "hardware sensor")
+                self._temp_provider = str(reading.get("provider") or "hardware sensor")
+                self._temp_sensor = str(reading.get("sensor") or "")
                 return float(reading["temperature_c"])
         except Exception:
             pass
-        self._cpu_temp_provider = None
+        self._temp_provider = None
+        self._temp_sensor = None
         return -1.0
 
     def snapshot(self) -> dict:
@@ -447,6 +532,8 @@ class _SysMetrics:
                 "net": self.net,
                 "net_rx_mbps": self.net_rx_mbps,
                 "net_tx_mbps": self.net_tx_mbps,
+                "net_rx_bps": self.net_rx_bps,
+                "net_tx_bps": self.net_tx_bps,
                 "gpu": self.gpu,
                 "tmp": self.tmp,
                 "disk_percent": self.disk_percent,
@@ -455,6 +542,7 @@ class _SysMetrics:
                 "disk_free_gb": self.disk_free_gb,
                 "disk_read_mbps": self.disk_read_mbps,
                 "disk_write_mbps": self.disk_write_mbps,
+                "disk_active_percent": self.disk_active_percent,
                 "disk_path": self.disk_path,
             }
 
@@ -761,44 +849,157 @@ class MetricChip(QWidget):
         if not p.isActive():
             return
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        p.setBrush(QBrush(qcol(C.PANEL2, 220)))
-        p.setPen(QPen(qcol(C.BORDER_A), 1))
-        p.drawRoundedRect(r, 2, 2)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setBrush(QBrush(qcol(C.PANEL2, 190)))
+        p.setPen(QPen(qcol(C.BORDER_A, 190), 1))
+        p.drawRoundedRect(rect, 6, 6)
 
         color = C.RED if self._warning else self._color
+        p.setPen(QPen(qcol(color, 235), 1))
+        p.setBrush(QBrush(qcol(color, 225)))
+        p.drawEllipse(QRectF(7, 7, 4, 4))
+
+        p.setBrush(Qt.BrushStyle.NoBrush)
         p.setFont(QFont(UI_FONT, 7, QFont.Weight.Bold))
         p.setPen(QPen(qcol(C.TEXT_DIM), 1))
-        p.drawText(QRectF(5, 2, self.width() * 0.42, 13),
+        p.drawText(QRectF(15, 2, self.width() - 21, 13),
                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                    self._label)
+
         if self._mode != "graphs":
             p.setFont(QFont(UI_FONT, 8, QFont.Weight.Bold))
             p.setPen(QPen(qcol(color if self._value is not None else C.TEXT_DIM), 1))
-            p.drawText(QRectF(self.width() * 0.35, 2, self.width() * 0.60 - 4, 13),
-                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            p.drawText(QRectF(7, 14, self.width() - 13, 13),
+                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                        self._value_text)
 
         if self._mode in ("graphs", "both") and len(self._history) >= 2:
-            left, right = 5.0, self.width() - 5.0
-            top = 17.0 if self._mode == "both" else 15.0
-            bottom = self.height() - 4.0
-            h = max(2.0, bottom - top)
-            points = self._history[-24:]
+            left, right = 7.0, self.width() - 7.0
+            top, bottom = self.height() - 5.0, self.height() - 2.0
             path = QPainterPath()
+            points = self._history[-24:]
             for i, sample in enumerate(points):
                 x = left + (right - left) * i / max(1, len(points) - 1)
                 normalized = max(0.0, min(1.0, sample / self._max_value))
-                y = bottom - normalized * h
+                y = bottom - normalized * (bottom - top)
                 if i == 0:
                     path.moveTo(x, y)
                 else:
                     path.lineTo(x, y)
-            p.setPen(QPen(qcol(color, 205), 1.35))
+            p.setPen(QPen(qcol(color, 190), 1.0))
             p.drawPath(path)
-        elif self._mode in ("graphs", "both"):
-            p.setPen(QPen(qcol(C.BORDER_B), 1))
-            p.drawLine(5, self.height() - 5, self.width() - 5, self.height() - 5)
+        p.end()
+
+
+class _AccessBadge(QWidget):
+    """Compact vector icon that appears only while a capability is active."""
+
+    def __init__(self, key: str, tooltip: str, parent=None):
+        super().__init__(parent)
+        self.key = str(key)
+        self._phase_on = True
+        self._active = False
+        self.setFixedSize(22, 22)
+        self.setToolTip(tooltip)
+        self.setAccessibleName(tooltip)
+        self.setVisible(False)
+
+    def set_active(self, active: bool) -> None:
+        self._active = bool(active)
+        self.setVisible(self._active)
+        if self._active:
+            self.update()
+
+    def set_phase(self, on: bool) -> None:
+        on = bool(on)
+        if on != self._phase_on:
+            self._phase_on = on
+            if self._active:
+                self.update()
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        if not p.isActive():
+            return
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        cx, cy = self.width() / 2.0, self.height() / 2.0
+        alpha = 245 if self._phase_on else 105
+        color = qcol(C.PRI, alpha)
+        p.setPen(QPen(color, 1.55, Qt.PenStyle.SolidLine,
+                      Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+
+        # Draw recognizable silhouettes rather than arbitrary Unicode glyphs.
+        if self.key in ("mic", "microphone"):
+            p.drawRoundedRect(QRectF(cx - 3.0, cy - 7.0, 6.0, 10.0), 3.0, 3.0)
+            path = QPainterPath(QPointF(cx - 6.0, cy - 1.0))
+            path.cubicTo(cx - 6.0, cy + 3.0, cx - 3.0, cy + 5.0, cx, cy + 5.0)
+            path.cubicTo(cx + 3.0, cy + 5.0, cx + 6.0, cy + 3.0, cx + 6.0, cy - 1.0)
+            p.drawPath(path)
+            p.drawLine(int(cx), int(cy + 5), int(cx), int(cy + 8))
+            p.drawLine(int(cx - 3), int(cy + 8), int(cx + 3), int(cy + 8))
+        elif self.key == "network":
+            p.drawLine(int(cx - 6), int(cy + 4), int(cx), int(cy - 4))
+            p.drawLine(int(cx), int(cy - 4), int(cx + 6), int(cy + 4))
+            p.drawLine(int(cx - 6), int(cy + 4), int(cx + 6), int(cy + 4))
+            for x, y in ((cx - 6, cy + 4), (cx, cy - 4), (cx + 6, cy + 4)):
+                p.setBrush(QBrush(qcol(C.BG, 255)))
+                p.drawEllipse(QRectF(x - 2.0, y - 2.0, 4.0, 4.0))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+        elif self.key == "speaker":
+            path = QPainterPath(QPointF(cx - 7, cy - 3))
+            path.lineTo(cx - 3, cy - 3)
+            path.lineTo(cx + 1, cy - 7)
+            path.lineTo(cx + 1, cy + 7)
+            path.lineTo(cx - 3, cy + 3)
+            path.lineTo(cx - 7, cy + 3)
+            path.closeSubpath()
+            p.drawPath(path)
+            wave = QPainterPath(QPointF(cx + 4, cy - 4))
+            wave.cubicTo(cx + 8, cy - 2, cx + 8, cy + 2, cx + 4, cy + 4)
+            p.drawPath(wave)
+        elif self.key == "screen":
+            p.drawRoundedRect(QRectF(cx - 8, cy - 6, 16, 11), 1.8, 1.8)
+            p.drawLine(int(cx), int(cy + 5), int(cx), int(cy + 8))
+            p.drawLine(int(cx - 4), int(cy + 8), int(cx + 4), int(cy + 8))
+        elif self.key == "keyboard":
+            p.drawRoundedRect(QRectF(cx - 8, cy - 5, 16, 11), 1.6, 1.6)
+            for yy in (cy - 2, cy + 1):
+                for xx in (cx - 5, cx - 1, cx + 3):
+                    p.drawLine(int(xx), int(yy), int(xx + 1), int(yy))
+            p.drawLine(int(cx - 3), int(cy + 4), int(cx + 4), int(cy + 4))
+        elif self.key == "mouse":
+            p.drawRoundedRect(QRectF(cx - 5.5, cy - 8, 11, 16), 5.5, 5.5)
+            p.drawLine(int(cx), int(cy - 7), int(cx), int(cy - 2))
+        elif self.key == "browser":
+            p.drawRoundedRect(QRectF(cx - 8, cy - 6, 16, 12), 1.8, 1.8)
+            p.drawLine(int(cx - 7), int(cy - 2), int(cx + 7), int(cy - 2))
+            for xx in (cx - 5, cx - 2, cx + 1):
+                p.drawPoint(int(xx), int(cy - 4))
+        elif self.key == "files":
+            path = QPainterPath(QPointF(cx - 6, cy - 7))
+            path.lineTo(cx + 2, cy - 7)
+            path.lineTo(cx + 6, cy - 3)
+            path.lineTo(cx + 6, cy + 7)
+            path.lineTo(cx - 6, cy + 7)
+            path.closeSubpath()
+            p.drawPath(path)
+            p.drawLine(int(cx + 2), int(cy - 7), int(cx + 2), int(cy - 3))
+            p.drawLine(int(cx + 2), int(cy - 3), int(cx + 6), int(cy - 3))
+        elif self.key == "camera":
+            p.drawRoundedRect(QRectF(cx - 8, cy - 5, 16, 11), 2, 2)
+            p.drawRoundedRect(QRectF(cx - 3, cy - 7, 6, 3), 1, 1)
+            p.drawEllipse(QRectF(cx - 3, cy - 3, 6, 6))
+        elif self.key == "system":
+            p.drawRoundedRect(QRectF(cx - 5, cy - 5, 10, 10), 1.5, 1.5)
+            for offset in (-3, 0, 3):
+                p.drawLine(int(cx + offset), int(cy - 8), int(cx + offset), int(cy - 5))
+                p.drawLine(int(cx + offset), int(cy + 5), int(cx + offset), int(cy + 8))
+                p.drawLine(int(cx - 8), int(cy + offset), int(cx - 5), int(cy + offset))
+                p.drawLine(int(cx + 5), int(cy + offset), int(cx + 8), int(cy + offset))
+        elif self.key == "phone":
+            p.drawRoundedRect(QRectF(cx - 5.5, cy - 8, 11, 16), 2.2, 2.2)
+            p.drawLine(int(cx - 2), int(cy + 5), int(cx + 2), int(cy + 5))
         p.end()
 
 
@@ -930,6 +1131,23 @@ def _fmt_size(size: int) -> str:
     elif size < 1024**2: return f"{size/1024:.1f} KB"
     elif size < 1024**3: return f"{size/1024**2:.1f} MB"
     else:                return f"{size/1024**3:.1f} GB"
+
+
+def _fmt_rate(bytes_per_second: float, compact: bool = False) -> str:
+    """Human-readable throughput, in the unit a file manager would use."""
+    try:
+        value = max(0.0, float(bytes_per_second))
+    except (TypeError, ValueError):
+        value = 0.0
+    units = ("B/s", "KB/s", "MB/s", "GB/s")
+    for unit in units[:-1]:
+        if value < 1024.0:
+            break
+        value /= 1024.0
+    if compact:
+        unit = {"B/s": "B", "KB/s": "K", "MB/s": "M", "GB/s": "G"}[unit]
+        return f"{value:.0f}{unit}/s" if unit == "B" else f"{value:.1f}{unit}/s"
+    return f"{value:.0f} {unit}" if unit == "B/s" else f"{value:.1f} {unit}"
 
 
 class FileDropZone(QWidget):
@@ -1070,7 +1288,7 @@ class _DropCanvas(QWidget):
                    "Images · Video · Audio · PDF · Docs · Code · Data")
 
     def _paint_drag_over(self, p, W, H):
-        cx, cy = W / 2, H / 2
+        cy = H / 2
         p.setFont(QFont(UI_FONT, 20))
         p.setPen(QPen(qcol(C.PRI), 1))
         p.drawText(QRectF(0, cy - 24, W, 32), Qt.AlignmentFlag.AlignCenter, "⬇")
@@ -1347,8 +1565,11 @@ class SetupOverlay(QWidget):
         ))
         layout.addSpacing(6)
 
-        self._name_input = QLineEdit(str(self._saved_cfg.get("user_name") or ""))
-        self._name_input.setPlaceholderText("What should ORI call you?")
+        _saved_name = str(self._saved_cfg.get("user_name") or "").strip()
+        if _saved_name.casefold() in {"guest", "user", "saurabh"}:
+            _saved_name = ""
+        self._name_input = QLineEdit(_saved_name)
+        self._name_input.setPlaceholderText("Enter your name (optional)")
         self._name_input.setMaxLength(64)
         self._name_input.setMinimumHeight(36)
         self._name_input.setFont(QFont(UI_FONT, 10))
@@ -1357,8 +1578,18 @@ class SetupOverlay(QWidget):
                 border: 1px solid {C.BORDER}; border-radius: 2px; padding: 6px 9px; }}
             QLineEdit:focus {{ border-color: {C.PRI}; }}
         """)
-        layout.addWidget(self._label("YOUR NAME", 8, True, C.TEXT_DIM, Qt.AlignmentFlag.AlignLeft))
+        layout.addWidget(self._label("YOUR NAME (OPTIONAL)", 8, True, C.TEXT_DIM, Qt.AlignmentFlag.AlignLeft))
         layout.addWidget(self._name_input)
+
+        self._salutation_combo = QComboBox()
+        self._salutation_combo.addItem("Select how ORI should address you", "")
+        self._salutation_combo.addItem("Sir", "Sir")
+        self._salutation_combo.addItem("Ma'am", "Ma'am")
+        saved_salutation = str(self._saved_cfg.get("user_salutation") or "")
+        saved_salutation_index = self._salutation_combo.findData(saved_salutation)
+        if saved_salutation_index >= 0:
+            self._salutation_combo.setCurrentIndex(saved_salutation_index)
+        layout.addWidget(self._label("HOW SHOULD ORI ADDRESS YOU? (REQUIRED)", 8, True, C.TEXT_DIM, Qt.AlignmentFlag.AlignLeft))
 
         self._language_combo = QComboBox()
         for item in ("Auto detect", "Hinglish", "Hindi", "English"):
@@ -1372,7 +1603,7 @@ class SetupOverlay(QWidget):
         current_style = str(self._saved_cfg.get("conversation_style", "Natural & friendly"))
         idx = self._style_combo.findData(current_style)
         self._style_combo.setCurrentIndex(idx if idx >= 0 else 0)
-        for combo in (self._language_combo, self._style_combo):
+        for combo in (self._salutation_combo, self._language_combo, self._style_combo):
             combo.setMinimumHeight(36)
             combo.setFont(QFont(UI_FONT, 9))
             combo.setStyleSheet(f"""
@@ -1381,6 +1612,7 @@ class SetupOverlay(QWidget):
                 QComboBox QAbstractItemView {{ color: {C.TEXT}; background: #020805;
                     selection-background-color: {C.PRI_GHO}; border: 1px solid {C.BORDER}; }}
             """)
+        layout.addWidget(self._salutation_combo)
         layout.addWidget(self._label("PREFERRED LANGUAGE", 8, True, C.TEXT_DIM, Qt.AlignmentFlag.AlignLeft))
         layout.addWidget(self._language_combo)
         layout.addWidget(self._label("CONVERSATION STYLE", 8, True, C.TEXT_DIM, Qt.AlignmentFlag.AlignLeft))
@@ -1436,6 +1668,9 @@ class SetupOverlay(QWidget):
         key_help.setStyleSheet(f"color: {C.PRI}; background: transparent; border: none; text-align: left;")
         key_help.clicked.connect(lambda: __import__("webbrowser").open("https://aistudio.google.com/app/apikey"))
         layout.addWidget(key_help)
+        local = self._button("USE LOCAL OLLAMA")
+        local.clicked.connect(self._start_local)
+        layout.addWidget(local)
         layout.addStretch(1)
 
         self._key_status = self._label("", 8, color=C.TEXT_DIM, align=Qt.AlignmentFlag.AlignLeft)
@@ -1451,16 +1686,23 @@ class SetupOverlay(QWidget):
         layout.addLayout(actions)
         return page
 
+    def _start_local(self):
+        from core.companion import save_settings
+        save_settings(offline=True)
+        self.done.emit("", {"Windows": "windows", "Darwin": "mac"}.get(_OS, "linux"), self._profile)
+
     def _continue_to_key(self, skip: bool = False):
         name = self._name_input.text().strip()
-        if not name and not skip:
-            self._profile_error.setText("Enter a name, or choose Skip.")
-            self._name_input.setFocus()
+        salutation = str(self._salutation_combo.currentData() or "").strip()
+        if salutation not in {"Sir", "Ma'am"}:
+            self._profile_error.setText("Please select Sir or Ma'am before continuing.")
+            self._salutation_combo.setFocus()
             return
         if skip:
-            name = "Guest"
+            name = ""
         self._profile = {
             "user_name": name[:64],
+            "user_salutation": salutation,
             "preferred_language": (self._language_combo.currentData() or "Auto detect") if not skip else "Auto detect",
             "conversation_style": (self._style_combo.currentData() or "Natural & friendly") if not skip else "Natural & friendly",
             "guest_mode": True,
@@ -2611,12 +2853,12 @@ class PluginSettingsOverlay(QWidget):
         action = sec.get("action")
         if isinstance(action, dict) and callable(action.get("run")):
             form.addSpacing(2)
-            ab = QPushButton(str(action.get("label") or "TEST"))
+            ab = QPushButton(str(action.get("label") or "TEST").replace("_", " ").replace("-", " "))
             ab.setFixedHeight(30)
             ab.setFont(QFont(UI_FONT, 8, QFont.Weight.Bold))
             ab.setCursor(Qt.CursorShape.PointingHandCursor)
             ab.setStyleSheet(f"""
-                QPushButton {{ background: #07163a; color: {C.PRI};
+                QPushButton {{ background: rgba(3, 18, 9, 190); color: {C.PRI};
                     border: 1px solid {C.PRI_DIM}; border-radius: 3px; }}
                 QPushButton:hover {{ background: {C.PRI_GHO}; border-color: {C.PRI}; }}
             """)
@@ -3091,12 +3333,23 @@ class MainWindow(QMainWindow):
         # Video surface shares the same central stack as the waveform and camera.
         self._video_split = False        # is the sound a separate stream?
         self._video_sync_last_seek = 0.0
+        self._split_sync = SplitStreamSync()
         self._video_auto_muted = False   # did ORI close the mic, or the user?
         # These plain flags are read from action worker threads. _video_on means
         # the video panel is open; _video_playback_confirmed changes only when
         # Qt reports QMediaPlayer.PlayingState.
         self._video_on = False
         self._video_playback_confirmed = False
+        # Buffering recovery: remember what was opened so a stalled network
+        # stream can be reopened without asking the caller to resolve it again.
+        self._video_source = ""
+        self._video_audio_source = ""
+        self._video_network_source = False
+        self._video_recovery_attempts = 0
+        self._video_last_position = -1
+        self._video_last_progress_t = time.monotonic()
+        self._video_audio_progress = PlaybackProgressWatchdog(stall_after_s=8.0)
+        self._video_stall_since = 0.0
         self._video_cont = QWidget()
         self._video_cont.setStyleSheet(f"background: {C.BG};")
         _vid_v = QVBoxLayout(self._video_cont)
@@ -3174,6 +3427,7 @@ class MainWindow(QMainWindow):
                 lambda error, message: self._on_video_error("video", error, message)
             )
             self._video_player.playbackStateChanged.connect(self._on_video_playback_state_changed)
+            self._video_player.mediaStatusChanged.connect(self._on_video_media_status)
 
             # A SECOND player, for sound that arrives separately.
             #
@@ -3193,10 +3447,20 @@ class MainWindow(QMainWindow):
             self._video_sound.errorOccurred.connect(
                 lambda error, message: self._on_video_error("audio", error, message)
             )
+            self._video_sound.mediaStatusChanged.connect(self._on_video_media_status)
 
             self._video_sync = QTimer(self)
             self._video_sync.setInterval(1000)
             self._video_sync.timeout.connect(self._sync_video_sound)
+
+            # A network stream can report PlayingState while its position has
+            # stopped moving. Qt will not recover from that itself, so a small
+            # watchdog notices the freeze, nudges playback, and finally reopens
+            # the source while preserving the position.
+            self._video_watchdog = QTimer(self)
+            self._video_watchdog.setInterval(2000)
+            self._video_watchdog.timeout.connect(self._watch_video_buffer)
+            self._video_watchdog.start()
         else:
             self._video_scene = None
             self._video_item = None
@@ -3206,6 +3470,7 @@ class MainWindow(QMainWindow):
             self._video_sound = None
             self._video_sound_out = None
             self._video_sync = None
+            self._video_watchdog = None
             _miss = QLabel("Video playback is not available in this Qt install.")
             _miss.setAlignment(Qt.AlignmentFlag.AlignCenter)
             _miss.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
@@ -3307,6 +3572,11 @@ class MainWindow(QMainWindow):
         self._location_generation = 0
         self._weather_busy = False
         self._weather_generation = 0
+        self._weather_button_texts = {
+            "ip": "ENABLE APPROX. AREA WEATHER",
+            "city": "USE CITY & GET WEATHER",
+            "refresh": "REFRESH WEATHER",
+        }
         self._cam_stop = threading.Event()
 
         # Camera preview overlay (child of central widget, positioned in resizeEvent)
@@ -3388,7 +3658,7 @@ class MainWindow(QMainWindow):
             cam_idx = 0
             try:
                 import json as _j
-                cfg = _j.loads((CONFIG_DIR / "api_keys.json").read_text())
+                cfg = _j.loads(API_FILE.read_text(encoding="utf-8"))
                 cam_idx = int(cfg.get("camera_index", 0))
             except Exception:
                 pass
@@ -3401,12 +3671,27 @@ class MainWindow(QMainWindow):
                 cap = cv2.VideoCapture(0)
             if not cap.isOpened():
                 return
+            from core.companion import settings
+            palm = None
+            if settings().get("palm"):
+                try:
+                    from core.gesture import Palm
+                    palm = Palm()
+                except Exception:
+                    self._log_sig.emit("SYS: Gesture model unavailable. Camera preview is still available.")
             # warm-up frames
             for _ in range(5):
                 cap.read()
             while not self._cam_stop.wait(0.033) and cap.isOpened():
                 ret, frame = cap.read()
                 if ret and frame is not None:
+                    if palm and self.on_interrupt:
+                        try:
+                            if palm.update(frame):
+                                self.on_interrupt()
+                        except Exception:
+                            palm = None
+                            self._log_sig.emit("SYS: Open-palm detection stopped.")
                     _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 65])
                     self._cam_frame_sig.emit(buf.tobytes())
             cap.release()
@@ -3433,6 +3718,13 @@ class MainWindow(QMainWindow):
         """
         if self._video_sync:
             self._video_sync.stop()
+        self._split_sync = SplitStreamSync()
+        self._video_recovery_attempts = 0
+        self._video_last_position = -1
+        self._video_last_progress_t = time.monotonic()
+        if hasattr(self, "_video_audio_progress"):
+            self._video_audio_progress.reset(now=time.monotonic())
+        self._video_stall_since = 0.0
         for p in (self._video_player, self._video_sound):
             if p:
                 try:
@@ -3458,10 +3750,23 @@ class MainWindow(QMainWindow):
         self._cam_stop.set()
         self._reset_video_players()
 
-        self._video_title.setText(f"▶  {(title or 'VIDEO')[:44].upper()}")
+        self._video_title_text = (title or "VIDEO")[:44].upper()
+        self._video_title.setText(f"▶  {self._video_title_text}")
         self._video_split = bool(audio_source)
         self._video_sync_last_seek = 0.0
         self._set_video_muted(bool(muted))
+
+        raw_source = str(source or "")
+        self._video_source = raw_source
+        self._video_audio_source = str(audio_source or "")
+        self._video_network_source = raw_source.lower().startswith(
+            ("http://", "https://")
+        )
+        self._video_recovery_attempts = 0
+        self._video_last_position = -1
+        self._video_last_progress_t = time.monotonic()
+        self._video_audio_progress.reset(now=time.monotonic())
+        self._video_stall_since = 0.0
 
         url = (QUrl.fromLocalFile(source) if Path(source).exists()
                else QUrl(source))
@@ -3473,6 +3778,8 @@ class MainWindow(QMainWindow):
         self._hud_cam_stack.setCurrentIndex(2)
         self._video_on = True
         self._video_playback_confirmed = False
+        if self._video_watchdog:
+            self._video_watchdog.start()
         # Re-run now that the video panel is open: _set_video_muted ran
         # before this line and saw no video, so its mic check was a no-op.
         self._sync_mic_for_video()
@@ -3488,6 +3795,174 @@ class MainWindow(QMainWindow):
             and HAVE_VIDEO
             and state == QMediaPlayer.PlaybackState.PlayingState
         )
+        if state == QMediaPlayer.PlaybackState.PlayingState:
+            self._video_last_progress_t = time.monotonic()
+
+    def _on_video_media_status(self, status) -> None:
+        """React to Qt's buffering state and finish cleanly at end of media."""
+        if not self._video_on:
+            return
+        media = QMediaPlayer.MediaStatus
+        if status == media.EndOfMedia:
+            # Leave the panel on the last frame only for as long as it takes to
+            # hand the centre of the HUD back to the waveform.
+            QTimer.singleShot(0, self._on_video_close)
+            return
+        if status in (media.LoadingMedia, media.StalledMedia, media.BufferingMedia):
+            if self._video_stall_since <= 0:
+                self._video_stall_since = time.monotonic()
+        else:
+            self._video_stall_since = 0.0
+            if status in (media.BufferedMedia, media.LoadedMedia):
+                self._video_recovery_attempts = 0
+
+    def _watch_video_buffer(self) -> None:
+        """Detect a stream that reports Playing but has stopped advancing.
+
+        Qt's own media backend does not always recover from a dropped network
+        segment. This runs only while the video panel is open, and its actions
+        are deliberately gentle first: re-issue play and nudge the position.
+        Only after that fails is the source reopened, preserving the position.
+        """
+        if not (self._video_on and self._video_player):
+            return
+        try:
+            now = time.monotonic()
+            # YouTube audio is carried by a second QMediaPlayer. The old watchdog
+            # watched only the picture position, so a frozen soundtrack could
+            # remain silent while the video kept advancing.
+            if self._video_split and self._video_sound:
+                audio_playing = (
+                    self._video_sound.playbackState()
+                    == QMediaPlayer.PlaybackState.PlayingState
+                )
+                audio_position = int(self._video_sound.position())
+                if self._video_audio_progress.stalled(
+                    audio_position, now, playing=audio_playing
+                ):
+                    log_diagnostic(
+                        f"Audio watchdog: split soundtrack stopped advancing at "
+                        f"{audio_position} ms; rebuilding the media stream."
+                    )
+                    self.write_log(
+                        "SYS: Media audio stopped responding. Recovering the soundtrack…"
+                    )
+                    self._recover_video_stream(
+                        audio_position, force_reopen=bool(self._video_network_source)
+                    )
+                    self._video_audio_progress.reset(
+                        now=time.monotonic(), position=audio_position
+                    )
+                    return
+            if self._video_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+                self._video_last_progress_t = time.monotonic()
+                self._video_last_position = int(self._video_player.position())
+                return
+            position = int(self._video_player.position())
+            if position != self._video_last_position:
+                self._video_last_position = position
+                self._video_last_progress_t = now
+                if self._video_stall_since <= 0:
+                    self._video_recovery_attempts = 0
+                return
+            frozen_for = now - self._video_last_progress_t
+            audio_waiting = bool(
+                self._video_split and self._video_sound and
+                self._video_sound.mediaStatus() in (
+                    QMediaPlayer.MediaStatus.LoadingMedia,
+                    QMediaPlayer.MediaStatus.StalledMedia,
+                    QMediaPlayer.MediaStatus.BufferingMedia,
+                )
+            )
+            if frozen_for < 7.0 and not (audio_waiting and frozen_for >= 4.0):
+                return
+            # A frozen local file is not a buffering problem; one nudge, then
+            # release the panel rather than sit on a black rectangle.
+            force_reopen = bool(self._video_network_source)
+            self._recover_video_stream(position, force_reopen=force_reopen)
+        except Exception as exc:
+            log_diagnostic(
+                f"Video watchdog failed: {type(exc).__name__}: {exc}"
+            )
+
+    def _recover_video_stream(self, resume_ms: int, force_reopen: bool = False) -> None:
+        """Nudge, then reopen, a stalled stream without losing its place."""
+        self._video_recovery_attempts += 1
+        attempt = self._video_recovery_attempts
+        self._video_last_progress_t = time.monotonic()
+        self._video_stall_since = 0.0
+        if attempt > 4:
+            log_diagnostic("Video watchdog: recovery exhausted; closing the player.")
+            self.write_log(
+                "SYS: The video stream stopped responding after several retries."
+            )
+            self._on_video_close()
+            return
+        resume_ms = max(0, int(resume_ms or 0))
+        log_diagnostic(
+            f"Video watchdog: playback frozen for {resume_ms} ms; "
+            f"recovery attempt {attempt}{' (reopening source)' if force_reopen else ''}."
+        )
+        if self._video_network_source and (force_reopen or attempt >= 2):
+            self._reopen_video_stream(resume_ms)
+            return
+        try:
+            if resume_ms > 0:
+                self._video_player.setPosition(max(0, resume_ms + 250))
+            self._video_player.play()
+            if self._video_split and self._video_sound:
+                if resume_ms > 0:
+                    self._video_sound.setPosition(max(0, resume_ms + 250))
+                self._video_sound.play()
+        except Exception as exc:
+            log_diagnostic(
+                f"Video watchdog nudge failed: {type(exc).__name__}: {exc}"
+            )
+            if self._video_network_source:
+                self._reopen_video_stream(resume_ms)
+
+    def _reopen_video_stream(self, resume_ms: int) -> None:
+        """Rebuild both media players from the saved URLs, then seek back."""
+        try:
+            source = str(getattr(self, "_video_source", "") or "")
+            audio_source = str(getattr(self, "_video_audio_source", "") or "")
+            if not source:
+                self._on_video_close()
+                return
+            if self._video_split and self._video_sync:
+                self._video_sync.stop()
+            self._video_player.setSource(
+                QUrl.fromLocalFile(source) if Path(source).exists() else QUrl(source)
+            )
+            if self._video_split and self._video_sound:
+                self._video_sound.setSource(QUrl(audio_source))
+            self._video_player.play()
+            if self._video_split and self._video_sound:
+                self._video_sound.play()
+                if self._video_sync:
+                    self._video_sync.start()
+            if resume_ms > 0:
+                QTimer.singleShot(
+                    800, lambda ms=resume_ms: self._seek_video_pair(ms)
+                )
+        except Exception as exc:
+            log_diagnostic(
+                f"Video watchdog reopen failed: {type(exc).__name__}: {exc}"
+            )
+            self._on_video_close()
+
+    def _seek_video_pair(self, position_ms: int) -> None:
+        """Seek both split streams together after a reopen."""
+        if not self._video_on:
+            return
+        try:
+            self._video_player.setPosition(max(0, int(position_ms)))
+            if self._video_split and self._video_sound:
+                self._video_sound.setPosition(max(0, int(position_ms)))
+            self._video_last_position = max(0, int(position_ms))
+            self._video_last_progress_t = time.monotonic()
+        except Exception:
+            pass
 
     def _fit_video(self, *_a) -> None:
         """Size the picture to the panel, keeping its shape."""
@@ -3508,6 +3983,8 @@ class MainWindow(QMainWindow):
             pass
 
     def _on_video_close(self) -> None:
+        if self._video_watchdog:
+            self._video_watchdog.stop()
         self._reset_video_players()
         if self._video_sound:
             try:
@@ -3518,6 +3995,9 @@ class MainWindow(QMainWindow):
         self._video_split = False
         self._video_on = False
         self._video_playback_confirmed = False
+        self._video_source = ""
+        self._video_audio_source = ""
+        self._video_network_source = False
         self._hud_cam_stack.setCurrentIndex(0)
         self._sync_mic_for_video()      # gives the microphone back
 
@@ -3562,32 +4042,63 @@ class MainWindow(QMainWindow):
             self._set_muted(False, "The video is quiet again.")
 
     def _sync_video_sound(self) -> None:
-        """Correct split-stream drift without seeking the soundtrack every second.
+        """Keep split picture/sound streams together WITHOUT touching the sound.
 
-        Frequent setPosition() calls restart decoder buffers and can themselves
-        sound like skips. Small drift is corrected with a barely audible rate
-        adjustment; a large correction is rate-limited to one seek every four
-        seconds so a buffering stream cannot trigger repeated cuts.
+        The soundtrack is the master clock. Earlier builds corrected drift by
+        changing the *audio* player's playback rate every second and by seeking
+        it; that re-initialises the audio resampler/decoder and is exactly what
+        made the sound stutter after 5-10 minutes (the time it takes two
+        independent clocks to drift past the correction threshold) while the
+        picture stayed smooth. Now only the VIDEO player is nudged: a picture
+        running a few percent fast or slow for a moment is invisible.
         """
         if not (self._video_split and self._video_sound and self._video_player):
             return
         try:
-            playing = QMediaPlayer.PlaybackState.PlayingState
-            if (
-                self._video_player.playbackState() != playing
-                or self._video_sound.playbackState() != playing
-            ):
+            Playing = QMediaPlayer.PlaybackState.PlayingState
+            Paused = QMediaPlayer.PlaybackState.PausedState
+            status = QMediaPlayer.MediaStatus
+            # BufferingMedia means "playing, topping up the buffer" in Qt, so
+            # only Loading/Stalled count as "no data right now".
+            waiting = (status.LoadingMedia, status.StalledMedia)
+            sync = self._split_sync
+
+            audio_waiting = self._video_sound.mediaStatus() in waiting
+            video_waiting = self._video_player.mediaStatus() in waiting
+            video_state = self._video_player.playbackState()
+            audio_state = self._video_sound.playbackState()
+            # Only correct while the soundtrack is genuinely running; a stopped
+            # or errored soundtrack must not drag the picture around.
+            if audio_state != Playing:
                 return
-            drift = self._video_sound.position() - self._video_player.position()
-            rate, should_seek = audio_sync_action(drift)
-            self._video_sound.setPlaybackRate(rate)
-            now = time.monotonic()
-            if should_seek and now - self._video_sync_last_seek >= 8.0:
-                self._video_sound.setPlaybackRate(1.0)
-                self._video_sound.setPosition(self._video_player.position())
-                self._video_sync_last_seek = now
-        except Exception:
-            pass
+            if video_state not in (Playing, Paused):
+                return
+            if video_state == Paused and not sync.holding:
+                return      # paused by someone else; leave it alone
+
+            decision = sync.decide(
+                audio_ms=self._video_sound.position(),
+                video_ms=self._video_player.position(),
+                audio_waiting=audio_waiting,
+                video_waiting=video_waiting,
+                now=time.monotonic(),
+            )
+            if decision.pause_video:
+                self._video_player.pause()
+                log_diagnostic("Video sync: picture held while the soundtrack buffers.")
+            if decision.resume_video:
+                self._video_player.play()
+            if decision.seek_video_to_ms is not None:
+                self._video_player.setPlaybackRate(1.0)
+                self._video_player.setPosition(decision.seek_video_to_ms)
+                self._video_sync_last_seek = time.monotonic()
+                log_diagnostic(
+                    f"Video sync: picture re-aligned to soundtrack at {decision.seek_video_to_ms} ms."
+                )
+            elif decision.video_rate is not None:
+                self._video_player.setPlaybackRate(decision.video_rate)
+        except Exception as exc:
+            log_diagnostic(f"Video sync tick failed: {type(exc).__name__}: {exc}")
 
     def _sync_video_mute_btn(self) -> None:
         out = self._video_sound_out if self._video_split else self._video_audio
@@ -3613,6 +4124,24 @@ class MainWindow(QMainWindow):
         if details:
             message += f": {details[:500]}"
         log_diagnostic(message)
+        # A network stream can fail transiently while the server switches
+        # mirrors. Reopen once or twice before declaring the video unplayable.
+        if (
+            self._video_on
+            and self._video_network_source
+            and self._video_recovery_attempts < 2
+        ):
+            position = 0
+            try:
+                position = int(self._video_player.position())
+            except Exception:
+                pass
+            self._video_recovery_attempts += 1
+            self.write_log("SYS: Video stream interrupted — reconnecting…")
+            QTimer.singleShot(
+                900, lambda ms=position: self._recover_video_stream(ms, force_reopen=True)
+            )
+            return
         self.write_log(f"SYS: The video could not be played — {message}.")
         self._on_video_close()
 
@@ -3655,7 +4184,7 @@ class MainWindow(QMainWindow):
                 radius=radius, fill=(*DARK, 255), outline=(*EDGE, 240), width=max(1, S // 90),
             )
 
-            cx, cy = S // 2, S // 2
+            cy = S // 2
             left, right = int(S * 0.19), int(S * 0.81)
             d.line([left, cy, right, cy], fill=(*GREEN, 75), width=max(1, S // 120))
             # A deliberate fixed waveform silhouette, not a live/random animation.
@@ -3954,11 +4483,13 @@ class MainWindow(QMainWindow):
         # Optional weather, date and temperature collapse first on narrower windows.
         width = self.width()
         if hasattr(self, "_top_temp_lbl"):
-            self._top_temp_lbl.setVisible(width >= 1180)
+            self._top_temp_lbl.setVisible(width >= 1120)
         if hasattr(self, "_top_weather_lbl"):
             self._top_weather_lbl.setVisible(width >= 1360)
         if hasattr(self, "_date_lbl"):
-            self._date_lbl.setVisible(width >= 1160)
+            self._date_lbl.setVisible(width >= 1240)
+        if hasattr(self, "_clock_lbl"):
+            self._clock_lbl.setVisible(True)
         cw = self.centralWidget()
         if self._overlay and self._overlay.isVisible():
             ow, oh = 560, 470
@@ -4028,28 +4559,25 @@ class MainWindow(QMainWindow):
             )
 
         # NET
-        net = snap["net"]
-        if net < 1.0:
-            net_str = f"{net*1024:.0f}KB/s"
-        else:
-            net_str = f"{net:.1f}MB/s"
-        net_pct = min(100, net * 10)  # 10 MB/s = %100
-        self._bar_net.set_value(net_pct, net_str)
+        net = snap["net"]                       # combined MB/s (card scale)
+        rx_bps = float(snap.get("net_rx_bps", 0.0) or 0.0)
+        tx_bps = float(snap.get("net_tx_bps", 0.0) or 0.0)
+        net_pct = min(100.0, net * 10.0)        # 10 MB/s fills the graph
+        self._bar_net.set_value(net_pct, _fmt_rate((rx_bps + tx_bps), compact=True))
 
-        # Live network throughput. This is actual computer interface traffic,
-        # not an ISP bandwidth test.
+        # Show received/download traffic only. This is live device traffic,
+        # not an ISP bandwidth test; upload is intentionally omitted from the HUD.
         rx_mbps = float(snap.get("net_rx_mbps", 0.0) or 0.0)
-        tx_mbps = float(snap.get("net_tx_mbps", 0.0) or 0.0)
         if hasattr(self, "_top_net_lbl"):
             self._top_net_lbl.set_metric(
-                rx_mbps + tx_mbps,
-                f"{rx_mbps:.1f}/{tx_mbps:.1f}M",
-                "both",
+                rx_bps / (1024 * 1024),
+                f"↓ {_fmt_rate(rx_bps, compact=True)}",
+                "percentages",
                 tooltip=(
-                    "Live computer network traffic, not an internet speed test. "
-                    f"Download: {rx_mbps:.2f} Mbps · Upload: {tx_mbps:.2f} Mbps"
+                    "Live download traffic received by this PC (not an internet speed test).\n"
+                    f"Download: {_fmt_rate(rx_bps)} ({rx_mbps:.2f} Mbps)"
                 ),
-                max_value=100.0,
+                max_value=20.0,
             )
 
         # GPU
@@ -4074,31 +4602,47 @@ class MainWindow(QMainWindow):
                     ),
                 )
 
-        # System volume usage
+        # Disk active time — Task Manager style. Used space stays in the
+        # tooltip; the chip itself answers "is the disk busy right now?".
         raw_disk_percent = snap.get("disk_percent")
         disk_percent = float(raw_disk_percent) if raw_disk_percent is not None else -1.0
+        raw_disk_active = snap.get("disk_active_percent")
+        try:
+            disk_active = float(raw_disk_active) if raw_disk_active is not None else -1.0
+        except (TypeError, ValueError):
+            disk_active = -1.0
         if hasattr(self, "_top_disk_lbl"):
+            used = snap.get("disk_used_gb")
+            total = snap.get("disk_total_gb")
+            free = snap.get("disk_free_gb")
+            read_rate = float(snap.get("disk_read_mbps", 0.0) or 0.0)
+            write_rate = float(snap.get("disk_write_mbps", 0.0) or 0.0)
+            volume_detail = ""
             if disk_percent >= 0:
-                used = snap.get("disk_used_gb")
-                total = snap.get("disk_total_gb")
-                free = snap.get("disk_free_gb")
-                read_rate = float(snap.get("disk_read_mbps", 0.0) or 0.0)
-                write_rate = float(snap.get("disk_write_mbps", 0.0) or 0.0)
-                disk_detail = (
-                    f"System volume {snap.get('disk_path')}: {disk_percent:.1f}% used"
-                    + (f" ({used:.1f}/{total:.1f} GB; {free:.1f} GB free)" if used is not None and total is not None and free is not None else "")
-                    + f" · Disk read {read_rate:.2f} MB/s · write {write_rate:.2f} MB/s"
-                )
+                volume_detail = f"\nSystem volume {snap.get('disk_path')}: {disk_percent:.1f}% full"
+                if used is not None and total is not None and free is not None:
+                    volume_detail += f" ({used:.1f}/{total:.1f} GB; {free:.1f} GB free)"
+            if disk_active >= 0:
                 self._top_disk_lbl.set_metric(
-                    disk_percent, f"{disk_percent:.0f}%",
+                    disk_active, f"{disk_active:.0f}%",
                     "both",
-                    tooltip=disk_detail,
-                    warning=disk_percent >= 95,
+                    tooltip=(
+                        "Disk active time (percentage of the last interval the disk "
+                        f"was busy): {disk_active:.1f}%\n"
+                        f"Read {read_rate:.2f} MB/s · Write {write_rate:.2f} MB/s"
+                        + volume_detail
+                    ),
+                    warning=disk_active >= 90,
                 )
             else:
                 self._top_disk_lbl.set_metric(
                     None, "N/A", getattr(self, "_metrics_display_mode", "both"),
-                    tooltip="System volume usage could not be read.",
+                    tooltip=(
+                        "Disk active time is unavailable on this system. "
+                        "Volume usage: "
+                        + (f"{disk_percent:.1f}% full" if disk_percent >= 0 else "unavailable")
+                        + volume_detail
+                    ),
                 )
 
         # TMP
@@ -4109,7 +4653,10 @@ class MainWindow(QMainWindow):
             if hasattr(self, "_top_temp_lbl"):
                 self._top_temp_lbl.set_metric(
                     tmp, f"{tmp:.0f}°C", getattr(self, "_metrics_display_mode", "both"),
-                    tooltip=f"CPU temperature: {tmp:.1f}°C",
+                    tooltip=(
+                        f"{getattr(_metrics, '_temp_sensor', '') or 'System'} temperature: {tmp:.1f}°C "
+                        f"({getattr(_metrics, '_temp_provider', '') or 'hardware sensor'})"
+                    ),
                     max_value=110.0,
                     warning=tmp >= 90,
                 )
@@ -4119,8 +4666,8 @@ class MainWindow(QMainWindow):
                 self._top_temp_lbl.set_metric(
                     None, "N/A", getattr(self, "_metrics_display_mode", "both"),
                     tooltip=(
-                        "No confirmed CPU temperature sensor is exposed. On Windows, run "
-                        "LibreHardwareMonitor with sensor support; ORI will not guess a temperature."
+                        "No confirmed CPU or GPU temperature sensor is exposed. On Windows, "
+                        "run LibreHardwareMonitor with its local web server enabled; ORI will not guess a temperature."
                     ),
                     max_value=110.0,
                 )
@@ -4188,7 +4735,9 @@ class MainWindow(QMainWindow):
 
     def _build_input_bar(self) -> QWidget:
         bar = QWidget()
-        bar.setFixedHeight(70)
+        bar.setMinimumHeight(70)
+        bar.setMaximumHeight(70)
+        self._input_bar = bar
         h = QHBoxLayout(bar)
         h.setContentsMargins(16, 4, 16, 14)
         h.setSpacing(10)
@@ -4201,24 +4750,23 @@ class MainWindow(QMainWindow):
         controls.setContentsMargins(0, 0, 0, 0)
         controls.setSpacing(6)
 
-        self._home_mute_btn = QPushButton("MIC ON")
-        self._home_mute_btn.setFixedSize(86, 34)
+        self._home_mute_btn = QPushButton("")
+        self._home_mute_btn.setFixedSize(44, 34)
         self._home_mute_btn.setToolTip("Toggle microphone mute (F4)")
         self._home_mute_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._home_mute_btn.setFont(QFont(UI_FONT, 8, QFont.Weight.Bold))
+        self._home_mute_btn.setIconSize(QSize(18, 18))
         self._style_mute_btn()
         self._home_mute_btn.clicked.connect(self._toggle_mute)
         controls.addWidget(self._home_mute_btn)
 
-        self._home_interrupt_btn = QPushButton("STOP VOICE")
-        self._home_interrupt_btn.setFixedSize(92, 34)
+        self._home_interrupt_btn = QPushButton("")
+        self._home_interrupt_btn.setFixedSize(44, 34)
         self._home_interrupt_btn.setToolTip("Interrupt ORI speech immediately (Esc)")
         self._home_interrupt_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._home_interrupt_btn.setFont(QFont(UI_FONT, 8, QFont.Weight.Bold))
+        self._home_interrupt_btn.setIconSize(QSize(18, 18))
         _stop_icon = CONFIG_DIR / "voice-stop.svg"
         if _stop_icon.exists():
             self._home_interrupt_btn.setIcon(QIcon(str(_stop_icon)))
-            self._home_interrupt_btn.setIconSize(QSize(16, 16))
         self._home_interrupt_btn.setStyleSheet(f"""
             QPushButton {{ color: {C.MUTED_C}; background: rgba(22, 0, 8, 190);
                 border: 1px solid {C.MUTED_C}; border-radius: 2px; padding: 0 6px; }}
@@ -4229,11 +4777,13 @@ class MainWindow(QMainWindow):
         controls.addWidget(self._home_interrupt_btn)
         h.addWidget(control_strip, stretch=0)
 
-        pill = GlassPanel(radius=2, brackets=True, opacity=0.82)
-        pill.setFixedHeight(52)
+        pill = GlassPanel(radius=10, brackets=False, opacity=0.88)
+        pill.setMinimumHeight(52)
+        pill.setMaximumHeight(52)
         pill.setMinimumWidth(320)
         pill.setMaximumWidth(820)
         pill.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._input_pill = pill
         pl = QHBoxLayout(pill)
         pl.setContentsMargins(14, 0, 8, 0)
         pl.addLayout(self._build_input_row())
@@ -4302,13 +4852,25 @@ class MainWindow(QMainWindow):
             f"border-bottom: 1px solid {C.BORDER}; }}"
         )
         row = QHBoxLayout(bar)
-        row.setContentsMargins(20, 8, 20, 8)
-        row.setSpacing(8)
+        row.setContentsMargins(16, 6, 16, 6)
+        row.setSpacing(6)
 
+        brand_widget = QWidget()
+        brand_layout = QHBoxLayout(brand_widget)
+        brand_layout.setContentsMargins(0, 0, 0, 0)
+        brand_layout.setSpacing(7)
+        brand_logo = QLabel()
+        brand_logo.setFixedSize(28, 28)
+        _logo_path = CONFIG_DIR / "ori.ico"
+        if _logo_path.exists():
+            brand_logo.setPixmap(QIcon(str(_logo_path)).pixmap(QSize(28, 28)))
+        brand_logo.setToolTip("Original ORI logo")
+        brand_layout.addWidget(brand_logo)
         brand = QLabel("ORI")
-        brand.setFont(QFont(UI_FONT, 19, QFont.Weight.Bold))
-        brand.setStyleSheet(f"color: {C.PRI}; background: transparent; letter-spacing: 2px;")
-        row.addWidget(brand)
+        brand.setFont(QFont(UI_FONT, 17, QFont.Weight.Bold))
+        brand.setStyleSheet(f"color: {C.PRI}; background: transparent; letter-spacing: 1.5px;")
+        brand_layout.addWidget(brand)
+        row.addWidget(brand_widget)
 
         pipe = QLabel("// PERSONAL SYSTEM")
         pipe.setFont(QFont(UI_FONT, 8, QFont.Weight.Bold))
@@ -4321,44 +4883,41 @@ class MainWindow(QMainWindow):
         self._system_state_lbl.setStyleSheet(f"color: {C.ACC}; background: transparent;")
         row.addWidget(self._system_state_lbl)
 
-        # Small live-use indicators. They appear only while a capability is in
-        # active use and blink gently; no permanent feature toolbar is added.
+        # Small live-use badges. They appear only while a capability is in
+        # active use and blink gently; the word labels have been replaced by
+        # compact ringed logos so the top bar stays readable in any language.
         access_widget = QWidget()
         access_layout = QHBoxLayout(access_widget)
         access_layout.setContentsMargins(0, 0, 0, 0)
-        access_layout.setSpacing(7)
-        for key, glyph, label, tip in (
-            ("mic", "◉", "MIC", "ORI is reading microphone audio"),
-            ("speaker", "♫", "SPK", "ORI is playing audio through the speaker"),
-            ("screen", "▣", "SCREEN", "ORI is capturing or continuously viewing the screen"),
-            ("keyboard", "⌨", "KEYS", "ORI is sending keyboard input"),
-            ("mouse", "⌖", "MOUSE", "ORI is controlling the pointer or mouse"),
-            ("browser", "◎", "WEB", "ORI is interacting with a browser"),
-            ("files", "▤", "FILES", "ORI is reading or changing files"),
-            ("camera", "◉", "CAM", "ORI is accessing the camera"),
-            ("network", "⌁", "NET", "ORI is connected to an online service"),
-            ("system", "▦", "SYSTEM", "ORI is querying or changing Windows system settings"),
-            ("phone", "▯", "PHONE", "A paired phone is actively sharing input or screen data"),
+        access_layout.setSpacing(4)
+        for key, tip in (
+            ("mic", "ORI is reading microphone audio"),
+            ("speaker", "ORI is playing audio through the speaker"),
+            ("screen", "ORI is capturing or continuously viewing the screen"),
+            ("keyboard", "ORI is sending keyboard input"),
+            ("mouse", "ORI is controlling the pointer or mouse"),
+            ("browser", "ORI is interacting with a browser"),
+            ("files", "ORI is reading or changing files"),
+            ("camera", "ORI is accessing the camera"),
+            ("network", "ORI is connected to an online service"),
+            ("system", "ORI is querying or changing Windows system settings"),
+            ("phone", "A paired phone is actively sharing input or screen data"),
         ):
-            lbl = QLabel(f"{glyph} {label}")
-            lbl.setVisible(False)
-            lbl.setToolTip(tip)
-            lbl.setFont(QFont(UI_FONT, 7, QFont.Weight.Bold))
-            lbl.setStyleSheet(f"color: {C.PRI}; background: transparent;")
-            self._access_labels[key] = lbl
-            access_layout.addWidget(lbl)
+            badge = _AccessBadge(key, tip)
+            self._access_labels[key] = badge
+            access_layout.addWidget(badge)
         row.addWidget(access_widget)
         row.addStretch(1)
 
         def _top_chip(text: str, width: int, tooltip: str = "") -> QLabel:
             chip = QLabel(text)
-            chip.setMinimumHeight(24)
+            chip.setMinimumHeight(30)
             chip.setFixedWidth(width)
             chip.setAlignment(Qt.AlignmentFlag.AlignCenter)
             chip.setFont(QFont(UI_FONT, 8, QFont.Weight.Bold))
             chip.setStyleSheet(
-                f"color: {C.PRI}; background: rgba(2, 14, 7, 170); "
-                f"border: 1px solid {C.BORDER}; border-radius: 2px; padding: 0 4px;"
+                f"color: {C.PRI}; background: rgba(2, 14, 7, 145); "
+                f"border: 1px solid {C.BORDER_A}; border-radius: 6px; padding: 0 7px;"
             )
             if tooltip:
                 chip.setToolTip(tooltip)
@@ -4370,14 +4929,16 @@ class MainWindow(QMainWindow):
             self._metrics_display_mode = "both"
         if self._metrics_display_mode not in ("percentages", "graphs", "both"):
             self._metrics_display_mode = "both"
-        self._top_cpu_lbl = MetricChip("CPU", C.PRI, 72)
-        self._top_ram_lbl = MetricChip("RAM", C.PRI, 72)
-        self._top_net_lbl = MetricChip("NET", C.PRI, 104)
-        self._top_gpu_lbl = MetricChip("GPU", C.PRI, 68)
-        self._top_disk_lbl = MetricChip("DSK", C.PRI, 68)
-        self._top_temp_lbl = MetricChip("TEMP", C.PRI, 84)
+        self._top_cpu_lbl = MetricChip("CPU", C.PRI, 62)
+        self._top_ram_lbl = MetricChip("RAM", C.PRI, 62)
+        self._top_net_lbl = MetricChip("NET", C.PRI, 112)
+        self._top_gpu_lbl = MetricChip("GPU", C.PRI, 62)
+        self._top_disk_lbl = MetricChip("DISK", C.PRI, 62)
+        self._top_temp_lbl = MetricChip("TEMP", C.PRI, 68)
+        # Compact weather chip; it collapses on narrow windows before the
+        # essential CPU/RAM/network/GPU/disk readings are affected.
         self._top_weather_lbl = _top_chip(
-            "WX OFF", 72,
+            "WX OFF", 132,
             "Weather is off until you enable it in Settings."
         )
         for _chip in (
@@ -4388,6 +4949,9 @@ class MainWindow(QMainWindow):
             row.addWidget(_chip)
 
         self._clock_lbl = QLabel("--:--")
+        self._clock_lbl.setFixedWidth(78)
+        self._clock_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._clock_lbl.setToolTip("Current local system time")
         self._clock_lbl.setFont(QFont(UI_FONT, 10, QFont.Weight.Bold))
         self._clock_lbl.setStyleSheet(f"color: {C.TEXT}; background: transparent;")
         row.addWidget(self._clock_lbl)
@@ -4396,20 +4960,35 @@ class MainWindow(QMainWindow):
         self._date_lbl.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
         row.addWidget(self._date_lbl)
 
-        self._settings_btn = QPushButton("SETTINGS")
+        # Icon-only entry point: the glyph is the settings logo, not a word.
+        self._settings_btn = QPushButton("")
         self._settings_btn.setCheckable(False)
         self._settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._settings_btn.setFixedHeight(34)
-        self._settings_btn.setFont(QFont(UI_FONT, 8, QFont.Weight.Bold))
+        self._settings_btn.setFixedSize(44, 34)
+        self._settings_btn.setIconSize(QSize(18, 18))
         self._settings_btn.setStyleSheet(f"""
             QPushButton {{ color: {C.PRI}; background: rgba(3, 20, 10, 220);
-                border: 1px solid {C.BORDER_B}; border-radius: 2px; padding: 0 14px; }}
+                border: 1px solid {C.BORDER_B}; border-radius: 2px; padding: 0; }}
             QPushButton:hover {{ color: {C.WHITE}; background: {C.PRI_GHO};
                 border-color: {C.PRI}; }}
         """)
+        self._set_settings_button_mode(False)
         self._settings_btn.clicked.connect(self._toggle_settings_page)
         row.addWidget(self._settings_btn)
         return bar
+
+    def _set_settings_button_mode(self, settings_open: bool) -> None:
+        """Swap the gear for a back arrow without changing the button's size."""
+        icon_name = "back-arrow.svg" if settings_open else "settings-gear.svg"
+        icon_path = CONFIG_DIR / icon_name
+        if icon_path.exists():
+            self._settings_btn.setIcon(QIcon(str(icon_path)))
+        self._settings_btn.setToolTip(
+            "Back to ORI" if settings_open else "Open ORI settings (Ctrl+,)"
+        )
+        self._settings_btn.setAccessibleName(
+            "Back to ORI" if settings_open else "Open settings"
+        )
 
     def set_access_indicator(self, name: str, active: bool) -> None:
         """Thread-safe entry point for the live access strip in the top bar."""
@@ -4421,24 +5000,31 @@ class MainWindow(QMainWindow):
                    "browser_control": "browser", "file": "files", "camera_access": "camera",
                    "internet": "network"}
         key = aliases.get(name, name)
-        label = self._access_labels.get(key)
-        if label is None:
+        badge = self._access_labels.get(key)
+        if badge is None:
             return
         if active:
             self._access_active.add(key)
-            label.show()
         else:
             self._access_active.discard(key)
-            label.hide()
+        setter = getattr(badge, "set_active", None)
+        if callable(setter):
+            setter(bool(active))
+        else:                       # compatibility with any legacy QLabel
+            badge.show() if active else badge.hide()
         self._tick_access_indicators()
 
     def _tick_access_indicators(self) -> None:
         self._access_blink_phase = not self._access_blink_phase
         for key in tuple(self._access_active):
-            label = self._access_labels.get(key)
-            if label is not None:
+            badge = self._access_labels.get(key)
+            setter = getattr(badge, "set_phase", None)
+            if callable(setter):
+                setter(self._access_blink_phase)
+                continue
+            if badge is not None:
                 color = C.PRI if self._access_blink_phase else C.PRI_DIM
-                label.setStyleSheet(f"color: {color}; background: transparent;")
+                badge.setStyleSheet(f"color: {color}; background: transparent;")
 
     def _toggle_settings_page(self) -> None:
         """Switch between the HUD and its single full settings page.
@@ -4450,12 +5036,12 @@ class MainWindow(QMainWindow):
             return
         if self._page_stack.currentWidget() is self._settings_page:
             self._page_stack.setCurrentWidget(self._home_page)
-            self._settings_btn.setText("SETTINGS")
+            self._set_settings_button_mode(False)
         else:
             self._close_setup()
             self._close_controls()
             self._page_stack.setCurrentWidget(self._settings_page)
-            self._settings_btn.setText("← BACK TO ORI")
+            self._set_settings_button_mode(True)
             self._refresh_settings_status()
 
     def _settings_card(self, parent_layout, title: str, subtitle: str = ""):
@@ -4502,7 +5088,7 @@ class MainWindow(QMainWindow):
         body = QFrame()
         body.setObjectName("SettingsCardBody")
         body.setVisible(False)
-        body.setStyleSheet(f"QFrame#SettingsCardBody {{ background: rgba(2, 10, 5, 224); border: none; }}")
+        body.setStyleSheet("QFrame#SettingsCardBody { background: rgba(2, 10, 5, 224); border: none; }")
         col = QVBoxLayout(body)
         col.setContentsMargins(18, 15, 18, 16)
         col.setSpacing(10)
@@ -4533,7 +5119,7 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(40, lambda target=shell: self._settings_scroll.ensureWidgetVisible(target, 0, 16))
 
     def _settings_label(self, text: str, width: int = 170) -> QLabel:
-        label = QLabel(text.upper())
+        label = QLabel(str(text).replace("_", " ").replace("-", " ").upper())
         label.setMinimumWidth(width)
         label.setFont(QFont(UI_FONT, 8, QFont.Weight.Bold))
         label.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent;")
@@ -4573,20 +5159,20 @@ class MainWindow(QMainWindow):
         return box
 
     def _settings_button(self, text: str, primary: bool = False):
-        btn = QPushButton(text)
-        btn.setMinimumHeight(34)
+        btn = QPushButton(str(text).replace("_", " ").replace("-", " "))
+        btn.setMinimumHeight(38)
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.setFont(QFont(UI_FONT, 8, QFont.Weight.Bold))
         if primary:
             btn.setStyleSheet(f"""
                 QPushButton {{ color: {C.BG}; background: {C.PRI};
-                    border: 1px solid {C.PRI}; border-radius: 2px; padding: 0 12px; }}
+                    border: 1px solid {C.PRI}; border-radius: 7px; padding: 0 14px; }}
                 QPushButton:hover {{ background: {C.WHITE}; }}
             """)
         else:
             btn.setStyleSheet(f"""
                 QPushButton {{ color: {C.PRI}; background: transparent;
-                    border: 1px solid {C.BORDER_B}; border-radius: 2px; padding: 0 12px; }}
+                    border: 1px solid {C.BORDER_B}; border-radius: 7px; padding: 0 14px; }}
                 QPushButton:hover {{ background: {C.PRI_GHO}; border-color: {C.PRI}; }}
             """)
         return btn
@@ -4601,51 +5187,134 @@ class MainWindow(QMainWindow):
         root.setSpacing(12)
 
         heading = QHBoxLayout()
+        heading.setSpacing(12)
+        mark = QLabel()
+        mark.setFixedSize(36, 36)
+        _settings_logo = CONFIG_DIR / "ori.ico"
+        if _settings_logo.exists():
+            mark.setPixmap(QIcon(str(_settings_logo)).pixmap(QSize(36, 36)))
+        mark.setToolTip("Original ORI logo")
+        heading.addWidget(mark)
+        title_box = QVBoxLayout()
+        title_box.setSpacing(1)
         title = QLabel("SETTINGS")
         title.setFont(QFont(UI_FONT, 17, QFont.Weight.Bold))
         title.setStyleSheet(f"color: {C.WHITE}; background: transparent; letter-spacing: 1px;")
-        heading.addWidget(title)
-        heading.addStretch(1)
-        caption = QLabel("ORI PERSONAL SYSTEM")
+        title_box.addWidget(title)
+        caption = QLabel("ORI PERSONAL SYSTEM · LOCAL AND PRIVATE")
         caption.setFont(QFont(UI_FONT, 7, QFont.Weight.Bold))
         caption.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent; letter-spacing: 1px;")
-        heading.addWidget(caption)
+        title_box.addWidget(caption)
+        heading.addLayout(title_box)
+        heading.addStretch(1)
+        self._settings_status_pill = QLabel("● READY")
+        self._settings_status_pill.setFont(QFont(UI_FONT, 7, QFont.Weight.Bold))
+        self._settings_status_pill.setStyleSheet(
+            f"color: {C.GREEN}; background: rgba(2, 22, 11, 170); "
+            f"border: 1px solid {C.BORDER_B}; border-radius: 9px; padding: 4px 11px;"
+        )
+        heading.addWidget(self._settings_status_pill)
         root.addLayout(heading)
 
-        nav = QHBoxLayout()
-        nav.setSpacing(6)
         self._settings_stack = QStackedWidget()
         self._settings_nav_buttons = []
-        nav_names = ("AI & PROFILE", "VOICE & AUDIO", "APPEARANCE", "SYSTEM", "PHONE REMOTE", "ABOUT")
+
+        sidebar = QFrame()
+        sidebar.setObjectName("SettingsSidebar")
+        sidebar.setFixedWidth(208)
+        sidebar.setStyleSheet(
+            f"QFrame#SettingsSidebar {{ background: rgba(2, 12, 7, 155); "
+            f"border: 1px solid {C.BORDER}; border-radius: 8px; }}"
+        )
+        nav = QVBoxLayout(sidebar)
+        nav.setContentsMargins(9, 11, 9, 11)
+        nav.setSpacing(5)
+        nav_caption = QLabel("NAVIGATION")
+        nav_caption.setFont(QFont(UI_FONT, 7, QFont.Weight.Bold))
+        nav_caption.setStyleSheet(
+            f"color: {C.TEXT_DIM}; background: transparent; "
+            f"letter-spacing: 1px; padding: 0 5px 5px 5px;"
+        )
+        nav.addWidget(nav_caption)
+        nav_names = (
+            ("AI & PROFILE", "settings-profile.svg"),
+            ("VOICE & AUDIO", "settings-audio.svg"),
+            ("APPEARANCE", "settings-appearance.svg"),
+            ("SYSTEM", "settings-system.svg"),
+            ("PHONE REMOTE", "settings-phone.svg"),
+            ("ABOUT", "settings-about.svg"),
+            ("UPDATES", "settings-system.svg"),
+            ("TERMS", "settings-about.svg"),
+        )
         nav_style = f"""
-            QPushButton {{ color: {C.TEXT_DIM}; background: rgba(2,10,5,120);
-                border: 1px solid {C.BORDER}; border-radius: 2px; padding: 0 12px;
-                min-height: 34px; font: 700 8pt '{UI_FONT}'; }}
-            QPushButton:checked {{ color: {C.PRI}; background: rgba(6,35,17,180);
+            QPushButton {{ color: {C.TEXT_DIM}; background: transparent;
+                border: 1px solid transparent; border-radius: 5px;
+                padding: 0 11px; min-height: 38px; text-align: left;
+                font: 700 8pt '{UI_FONT}'; }}
+            QPushButton:checked {{ color: {C.PRI}; background: rgba(8, 42, 21, 190);
                 border: 1px solid {C.PRI_DIM}; }}
-            QPushButton:hover {{ color: {C.WHITE}; border-color: {C.BORDER_B}; }}
+            QPushButton:hover {{ color: {C.WHITE}; background: rgba(5, 25, 13, 170); }}
         """
-        for index, label in enumerate(nav_names):
-            button = QPushButton(label)
+        for index, (label, icon_file) in enumerate(nav_names):
+            button = QPushButton(f"  {label}")
+            icon_path = CONFIG_DIR / icon_file
+            if icon_path.exists():
+                button.setIcon(QIcon(str(icon_path)))
+                button.setIconSize(QSize(17, 17))
             button.setCheckable(True)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.setStyleSheet(nav_style)
             button.clicked.connect(lambda checked=False, i=index: self._select_settings_category(i))
-            nav.addWidget(button, 1)
+            nav.addWidget(button)
             self._settings_nav_buttons.append(button)
-        root.addLayout(nav)
+        self._settings_instagram_btn = QPushButton("  INSTAGRAM")
+        self._settings_instagram_btn.setMinimumHeight(36)
+        self._settings_instagram_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._settings_instagram_btn.setFont(QFont(UI_FONT, 8, QFont.Weight.Bold))
+        _instagram_icon = CONFIG_DIR / "instagram.svg"
+        if _instagram_icon.exists():
+            self._settings_instagram_btn.setIcon(QIcon(str(_instagram_icon)))
+            self._settings_instagram_btn.setIconSize(QSize(18, 18))
+        self._settings_instagram_btn.setToolTip("Open ORI developer Instagram profile")
+        self._settings_instagram_btn.setAccessibleName("Open Instagram profile")
+        self._settings_instagram_btn.setStyleSheet(f"""
+            QPushButton {{ color: {C.PRI}; background: rgba(4, 25, 13, 175);
+                border: 1px solid {C.BORDER_B}; border-radius: 5px;
+                padding: 0 10px; text-align: left; }}
+            QPushButton:hover {{ color: {C.WHITE}; background: {C.PRI_GHO};
+                border-color: {C.PRI}; }}
+        """)
+        from ori_metadata import INSTAGRAM_URL as _SETTINGS_INSTAGRAM_URL
+        self._settings_instagram_btn.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl(_SETTINGS_INSTAGRAM_URL))
+        )
+        nav.addWidget(self._settings_instagram_btn)
+        nav.addStretch(1)
+        sidebar_note = QLabel("Changes are saved to your local ORI configuration.")
+        sidebar_note.setWordWrap(True)
+        sidebar_note.setFont(QFont(UI_FONT, 7))
+        sidebar_note.setStyleSheet(
+            f"color: {C.TEXT_DIM}; background: transparent; padding: 6px 5px;"
+        )
+        nav.addWidget(sidebar_note)
+
+        settings_body = QHBoxLayout()
+        settings_body.setSpacing(18)
+        settings_body.addWidget(sidebar)
+        settings_body.addWidget(self._settings_stack, 1)
+        root.addLayout(settings_body, 1)
 
         def panel(parent_layout, title_text: str, description: str = ""):
             frame = QFrame()
             frame.setObjectName("SettingsPanel")
             frame.setStyleSheet(
-                f"QFrame#SettingsPanel {{ background: rgba(2,10,5,150); "
-                f"border: 1px solid {C.BORDER}; border-radius: 3px; }}"
+                f"QFrame#SettingsPanel {{ background: rgba(3, 15, 9, 178); "
+                f"border: 1px solid {C.BORDER_B}; border-radius: 8px; }}"
             )
             box = QVBoxLayout(frame)
-            box.setContentsMargins(16, 13, 16, 14)
-            box.setSpacing(9)
-            title_lbl = QLabel(title_text)
+            box.setContentsMargins(18, 15, 18, 17)
+            box.setSpacing(10)
+            title_lbl = QLabel(f"▸  {title_text}")
             title_lbl.setFont(QFont(UI_FONT, 9, QFont.Weight.Bold))
             title_lbl.setStyleSheet(f"color: {C.PRI}; background: transparent; letter-spacing: 1px;")
             box.addWidget(title_lbl)
@@ -4661,7 +5330,7 @@ class MainWindow(QMainWindow):
         def row(parent_layout, label: str, control, label_width: int = 150):
             h = QHBoxLayout()
             h.setSpacing(12)
-            lbl = QLabel(label)
+            lbl = QLabel(str(label).replace("_", " ").replace("-", " "))
             lbl.setFixedWidth(label_width)
             lbl.setFont(QFont(UI_FONT, 8, QFont.Weight.Bold))
             lbl.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent;")
@@ -4694,8 +5363,8 @@ class MainWindow(QMainWindow):
             p.setStyleSheet("background: transparent;")
             p.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
             lay = QVBoxLayout(p)
-            lay.setContentsMargins(0, 2, 0, 0)
-            lay.setSpacing(10)
+            lay.setContentsMargins(1, 2, 7, 2)
+            lay.setSpacing(12)
             scroll.setWidget(p)
             return scroll, lay
 
@@ -4706,11 +5375,11 @@ class MainWindow(QMainWindow):
         profile_box = QVBoxLayout()
         key_box = QVBoxLayout()
         profile_frame = QFrame(); profile_frame.setObjectName("SettingsPanel")
-        profile_frame.setStyleSheet(f"QFrame#SettingsPanel {{ background: rgba(2,10,5,150); border: 1px solid {C.BORDER}; border-radius: 3px; }}")
+        profile_frame.setStyleSheet(f"QFrame#SettingsPanel {{ background: rgba(3, 15, 9, 178); border: 1px solid {C.BORDER_B}; border-radius: 8px; }}")
         profile_frame.setLayout(profile_box)
         profile_box.setContentsMargins(16, 13, 16, 14); profile_box.setSpacing(9)
         key_frame = QFrame(); key_frame.setObjectName("SettingsPanel")
-        key_frame.setStyleSheet(f"QFrame#SettingsPanel {{ background: rgba(2,10,5,150); border: 1px solid {C.BORDER}; border-radius: 3px; }}")
+        key_frame.setStyleSheet(f"QFrame#SettingsPanel {{ background: rgba(3, 15, 9, 178); border: 1px solid {C.BORDER_B}; border-radius: 8px; }}")
         key_frame.setLayout(key_box)
         key_box.setContentsMargins(16, 13, 16, 14); key_box.setSpacing(9)
         split.addWidget(profile_frame, 4)
@@ -4750,6 +5419,9 @@ class MainWindow(QMainWindow):
         self._save_identity_btn = save_identity
         save_identity.clicked.connect(self._save_identity_and_voice)
         profile_box.addWidget(save_identity, alignment=Qt.AlignmentFlag.AlignLeft)
+        self._advanced_btn = button("ASSISTANT SETTINGS")
+        self._advanced_btn.clicked.connect(self._open_assistant_settings)
+        profile_box.addWidget(self._advanced_btn)
         profile_box.addStretch(1)
 
         head = QLabel("GOOGLE AI STUDIO")
@@ -4884,7 +5556,7 @@ class MainWindow(QMainWindow):
         self._sensor_status_lbl = QLabel("")
         self._sensor_status_lbl.setWordWrap(True); self._sensor_status_lbl.setFont(QFont(UI_FONT, 8)); self._sensor_status_lbl.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
         system.addWidget(self._sensor_status_lbl)
-        sensor_btn = button("RECHECK CPU SENSOR")
+        sensor_btn = button("RECHECK TEMPERATURE")
         sensor_btn.clicked.connect(self._recheck_temperature_sensor)
         system.addWidget(sensor_btn, alignment=Qt.AlignmentFlag.AlignLeft)
         self._refresh_temperature_sensor_status()
@@ -4907,16 +5579,48 @@ class MainWindow(QMainWindow):
         location_actions.setSpacing(8)
         self._location_enable_btn = button("ALLOW DEVICE LOCATION", True)
         self._location_enable_btn.clicked.connect(self._enable_device_location)
+        self._weather_enable_btn = button("ENABLE APPROX. AREA WEATHER")
+        self._weather_enable_btn.setToolTip(
+            "Use your public IP once to approximate the area. No exact "
+            "coordinates are taken from the network."
+        )
+        self._weather_enable_btn.clicked.connect(self._enable_approx_weather)
+        self._weather_refresh_btn = button("REFRESH WEATHER")
+        self._weather_refresh_btn.clicked.connect(self._refresh_saved_weather)
         self._location_open_settings_btn = button("WINDOWS LOCATION PRIVACY")
         self._location_open_settings_btn.clicked.connect(self._open_windows_location_settings)
         location_actions.addWidget(self._location_enable_btn)
+        location_actions.addWidget(self._weather_enable_btn)
+        location_actions.addWidget(self._weather_refresh_btn)
         location_actions.addWidget(self._location_open_settings_btn)
         location_actions.addStretch(1)
         location.addLayout(location_actions)
 
-        self._location_disable_btn = button("DISABLE LOCATION & WEATHER")
+        city_row = QHBoxLayout()
+        city_row.setSpacing(8)
+        self._weather_city_input = self._settings_input(
+            str(cfg.get("weather_city") or "")
+        )
+        self._weather_city_input.setPlaceholderText(
+            "City or area, e.g. Varanasi — no device location needed"
+        )
+        self._weather_city_input.returnPressed.connect(self._use_manual_weather_city)
+        self._weather_city_btn = button("USE CITY & GET WEATHER", True)
+        self._weather_city_btn.clicked.connect(self._use_manual_weather_city)
+        city_row.addWidget(self._weather_city_input, 1)
+        city_row.addWidget(self._weather_city_btn)
+        location.addLayout(city_row)
+
+        disable_row = QHBoxLayout()
+        disable_row.setSpacing(8)
+        self._weather_disable_btn = button("DISABLE WEATHER")
+        self._weather_disable_btn.clicked.connect(self._disable_weather)
+        self._location_disable_btn = button("REVOKE DEVICE LOCATION")
         self._location_disable_btn.clicked.connect(self._disable_device_location)
-        location.addWidget(self._location_disable_btn, alignment=Qt.AlignmentFlag.AlignLeft)
+        disable_row.addWidget(self._weather_disable_btn)
+        disable_row.addWidget(self._location_disable_btn)
+        disable_row.addStretch(1)
+        location.addLayout(disable_row)
         location.addWidget(self._small_note(
             "Location is requested from Windows only while ORI is in the foreground. "
             "The saved coordinates stay in your local ORI configuration until you disable this feature. "
@@ -4947,106 +5651,133 @@ class MainWindow(QMainWindow):
         remote.addStretch(1)
         self._settings_stack.addWidget(p4)
 
-        # ABOUT & UPDATES ----------------------------------------------------
+        # ABOUT --------------------------------------------------------------
         p5, l5 = page_layout()
-        about = panel(l5, "ABOUT ORI", "Product information, creator profile and verified software updates.")
+        about = panel(l5, "ABOUT ORI", "Application information.")
         from ori_metadata import (
-            ABOUT_TEXT as _ORI_ABOUT_TEXT,
+            APP_VERSION as _ORI_VERSION,
+            DEVELOPER_NAME as _ORI_DEVELOPER,
+            BUILD_DATE as _ORI_BUILD_DATE,
             TERMS_TEXT as _ORI_TERMS_TEXT,
-            INSTAGRAM_URL as _ORI_INSTAGRAM_URL,
         )
-        about_text = QLabel(_ORI_ABOUT_TEXT)
-        about_text.setWordWrap(True)
-        about_text.setFont(QFont(UI_FONT, 8))
-        about_text.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent;")
-        about.addWidget(about_text)
 
-        social_row = QHBoxLayout()
-        self._instagram_btn = button("INSTAGRAM PROFILE ↗")
-        _instagram_icon = CONFIG_DIR / "instagram.svg"
-        if _instagram_icon.exists():
-            self._instagram_btn.setIcon(QIcon(str(_instagram_icon)))
-        self._instagram_btn.clicked.connect(
-            lambda: QDesktopServices.openUrl(QUrl(_ORI_INSTAGRAM_URL))
+        about_name = QLabel("ORI")
+        about_name.setFont(QFont(UI_FONT, 22, QFont.Weight.Bold))
+        about_name.setStyleSheet(f"color: {C.PRI}; background: transparent; letter-spacing: 2px;")
+        about.addWidget(about_name)
+
+        about_description = QLabel(
+            "ORI is a personal AI desktop assistant for voice and text conversations, "
+            "supported research, file understanding and user-approved desktop actions."
         )
-        social_row.addWidget(self._instagram_btn)
-        social_row.addStretch(1)
-        about.addLayout(social_row)
+        about_description.setWordWrap(True)
+        about_description.setFont(QFont(UI_FONT, 9))
+        about_description.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent;")
+        about.addWidget(about_description)
 
+        about_info = QFrame()
+        about_info.setObjectName("AboutInfo")
+        about_info.setStyleSheet(
+            f"QFrame#AboutInfo {{ background: rgba(2, 10, 5, 125); "
+            f"border: 1px solid {C.BORDER}; border-radius: 7px; }}"
+        )
+        about_info_layout = QVBoxLayout(about_info)
+        about_info_layout.setContentsMargins(14, 12, 14, 12)
+        about_info_layout.setSpacing(8)
+        for info_label, info_value in (
+            ("Version", f"{_ORI_VERSION}"),
+            ("Developer", _ORI_DEVELOPER),
+            ("Build date", _ORI_BUILD_DATE),
+            ("Platform", "Windows"),
+        ):
+            info_row = QHBoxLayout()
+            info_key = QLabel(info_label)
+            info_key.setFixedWidth(112)
+            info_key.setFont(QFont(UI_FONT, 8, QFont.Weight.Bold))
+            info_key.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+            info_val = QLabel(str(info_value))
+            info_val.setFont(QFont(UI_FONT, 9))
+            info_val.setStyleSheet(f"color: {C.TEXT}; background: transparent;")
+            info_row.addWidget(info_key)
+            info_row.addWidget(info_val, 1)
+            about_info_layout.addLayout(info_row)
+        about.addWidget(about_info)
+        about.addStretch(1)
+        self._settings_stack.addWidget(p5)
+
+        # UPDATES ------------------------------------------------------------
+        p6, l6 = page_layout()
+        updates = panel(l6, "SOFTWARE UPDATES", "Check for the latest ORI version and install verified updates.")
         update_note = QLabel(
-            "SOFTWARE UPDATES · One button guides you through each step: check, download, "
-            "then install and restart. Nothing downloads until you choose DOWNLOAD UPDATE."
+            "ORI checks the official release first. If an update is available, "
+            "the same button guides you through downloading, verifying and installing it."
         )
         update_note.setWordWrap(True)
         update_note.setFont(QFont(UI_FONT, 8))
-        update_note.setStyleSheet(f"color: {C.ACC}; background: transparent;")
-        about.addWidget(update_note)
+        update_note.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent;")
+        updates.addWidget(update_note)
+
         self._app_update_status_lbl = QLabel("Ready to check for an ORI update.")
         self._app_update_status_lbl.setWordWrap(True)
         self._app_update_status_lbl.setFont(QFont(UI_FONT, 8))
         self._app_update_status_lbl.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
-        about.addWidget(self._app_update_status_lbl)
+        updates.addWidget(self._app_update_status_lbl)
+
         self._app_update_progress_lbl = QLabel("Waiting for a download.")
         self._app_update_progress_lbl.setFont(QFont(UI_FONT, 8))
         self._app_update_progress_lbl.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
-        self._app_update_progress_lbl.setVisible(False)
-        about.addWidget(self._app_update_progress_lbl)
+        updates.addWidget(self._app_update_progress_lbl)
         self._app_update_progress = QProgressBar()
         self._app_update_progress.setRange(0, 100)
         self._app_update_progress.setValue(0)
-        self._app_update_progress.setFormat("%p%")
         self._app_update_progress.setTextVisible(True)
+        self._app_update_progress.setFormat("%p%")
         self._app_update_progress.setFixedHeight(12)
         self._app_update_progress.setStyleSheet(
-            f"QProgressBar {{ background: {C.BAR_BG}; color: {C.TEXT}; border: 1px solid {C.BORDER}; border-radius: 6px; text-align: center; }}"
+            f"QProgressBar {{ background: {C.BAR_BG}; border: 1px solid {C.BORDER}; "
+            f"border-radius: 6px; text-align: center; color: {C.TEXT}; }} "
             f"QProgressBar::chunk {{ background: {C.GREEN}; border-radius: 5px; }}"
         )
         self._app_update_progress.setVisible(False)
-        about.addWidget(self._app_update_progress)
+        self._app_update_progress_lbl.setVisible(False)
+        updates.addWidget(self._app_update_progress)
 
         self._latest_update_info = None
         self._staged_update = None
-        self._update_stage = "check"
+        self._update_flow_stage = "check"
         self._installed_setup_build = bool(
             platform.system() == "Windows"
             and getattr(sys, "frozen", False)
             and (Path(sys.executable).resolve().parent / "unins000.exe").is_file()
         )
-        update_actions = QHBoxLayout()
-        update_actions.setSpacing(8)
         self._update_action_btn = button("CHECK FOR UPDATES", True)
         self._update_action_btn.setToolTip(
-            "Checks GitHub first, then changes to Download Update and Install & Restart."
+            "One button guides you through checking, downloading and installing the verified update."
         )
         self._update_action_btn.clicked.connect(self._handle_update_action)
+        update_actions = QHBoxLayout()
         update_actions.addWidget(self._update_action_btn)
         update_actions.addStretch(1)
-        about.addLayout(update_actions)
+        updates.addLayout(update_actions)
+        updates.addStretch(1)
+        self._settings_stack.addWidget(p6)
 
-        terms_button = button("TERMS & CONDITIONS")
-        terms_button.clicked.connect(lambda: self._show_terms_dialog(_ORI_TERMS_TEXT))
-        about.addWidget(terms_button, alignment=Qt.AlignmentFlag.AlignLeft)
-
-        uninstall_note = QLabel(
-            "UNINSTALL ORI · Removes the application and its shortcuts from this Windows account. "
-            "Your API key, preferences and ORI memory are kept under LocalAppData so reinstalling "
-            "can restore them. Remove that personal data separately only when you no longer need it."
+        # TERMS --------------------------------------------------------------
+        p7, l7 = page_layout()
+        terms = panel(l7, "TERMS & CONDITIONS", "Please review the terms for using ORI.")
+        terms_body = QTextEdit()
+        terms_body.setReadOnly(True)
+        terms_body.setMinimumHeight(470)
+        terms_body.setPlainText(_ORI_TERMS_TEXT)
+        terms_body.setFont(QFont(UI_FONT, 8))
+        terms_body.setStyleSheet(
+            f"QTextEdit {{ color: {C.TEXT_MED}; background: rgba(0,0,0,130); "
+            f"border: 1px solid {C.BORDER}; border-radius: 5px; padding: 10px; }}"
         )
-        uninstall_note.setWordWrap(True)
-        uninstall_note.setFont(QFont(UI_FONT, 8))
-        uninstall_note.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
-        about.addWidget(uninstall_note)
-        self._uninstall_ori_btn = button("UNINSTALL ORI")
-        self._uninstall_ori_btn.setEnabled(self._installed_setup_build)
-        self._uninstall_ori_btn.setToolTip(
-            "Available after installing ORI with the official Windows Setup installer."
-        )
-        self._uninstall_ori_btn.clicked.connect(self._uninstall_ori)
-        about.addWidget(self._uninstall_ori_btn, alignment=Qt.AlignmentFlag.AlignLeft)
-        about.addStretch(1)
-        self._settings_stack.addWidget(p5)
+        terms.addWidget(terms_body)
+        terms.addStretch(1)
+        self._settings_stack.addWidget(p7)
 
-        root.addWidget(self._settings_stack, 1)
         self._settings_page_status = QLabel("")
         self._settings_page_status.setWordWrap(True)
         self._settings_page_status.setFont(QFont(UI_FONT, 8))
@@ -5095,21 +5826,29 @@ class MainWindow(QMainWindow):
     def _refresh_temperature_sensor_status(self) -> None:
         if not hasattr(self, "_sensor_status_lbl"):
             return
-        value = _metrics.snapshot().get("tmp", -1.0)
+        snapshot = _metrics.snapshot()
+        value = snapshot.get("tmp", -1.0)
+        source = str(getattr(_metrics, "_temp_provider", "") or "hardware sensor")
+        sensor = str(getattr(_metrics, "_temp_sensor", "") or "")
         if value is not None and float(value) >= 0:
-            self._sensor_status_lbl.setText(f"CPU SENSOR ONLINE · {float(value):.1f} °C · Live hardware reading.")
+            source_label = "GPU" if "gpu" in source.casefold() or "nvidia" in source.casefold() else "CPU"
+            detail = f" · {sensor}" if sensor else ""
+            self._sensor_status_lbl.setText(
+                f"{source_label} SENSOR ONLINE · {float(value):.1f} °C{detail} · Live hardware reading."
+            )
             self._sensor_status_lbl.setStyleSheet(f"color: {C.GREEN}; background: transparent;")
         else:
             self._sensor_status_lbl.setText(
-                "CPU temperature is unavailable. With LibreHardwareMonitor 0.9.6, open Options → Remote Web Server → Run (default localhost:8085). ORI reads its local data.json endpoint and never invents a temperature."
+                "No CPU or GPU temperature sensor is available. ORI checks supported CPU sensors first, "
+                "then NVIDIA GPU temperature. For additional sensors, run LibreHardwareMonitor "
+                "with its local web server enabled. ORI will not guess a temperature."
             )
             self._sensor_status_lbl.setStyleSheet(f"color: {C.ACC}; background: transparent;")
 
     def _recheck_temperature_sensor(self) -> None:
-        # The shared sensor resolver does not cache hardware handles. Force the
-        # background metrics loop to query it on its next slow cycle.
+        # Force both CPU and GPU temperature sources to be checked on the next slow cycle.
         _metrics._slow_tick = 0
-        self._sensor_status_lbl.setText("Rechecking hardware temperature sensors…")
+        self._sensor_status_lbl.setText("Rechecking CPU and GPU temperature sensors…")
         QTimer.singleShot(2600, self._finish_temperature_sensor_recheck)
 
     def _finish_temperature_sensor_recheck(self) -> None:
@@ -5139,46 +5878,34 @@ class MainWindow(QMainWindow):
         label.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
         return label
 
-    def _set_update_action(self, stage: str) -> None:
-        """Render the single update button for the current safe updater stage."""
-        labels = {
-            "check": "CHECK FOR UPDATES",
-            "checking": "CHECKING…",
-            "download": "DOWNLOAD UPDATE",
-            "downloading": "DOWNLOADING…",
-            "install": "OPEN UPDATE ASSISTANT",
-            "installing": "STARTING INSTALLER…",
-        }
-        if stage not in labels:
-            stage = "check"
-        self._update_stage = stage
-        action = getattr(self, "_update_action_btn", None)
-        if action is None:
-            return
-        action.setText(labels[stage])
-        action.setEnabled(
-            stage not in {"checking", "downloading", "installing"}
-            and not (stage == "install" and not self._installed_setup_build)
-        )
-
     def _handle_update_action(self) -> None:
-        """Advance exactly one user-confirmed step in the update flow."""
-        stage = getattr(self, "_update_stage", "check")
+        """Advance the single-button update flow according to its current stage."""
+        stage = str(getattr(self, "_update_flow_stage", "check"))
         if stage == "download":
             self._download_checked_update()
         elif stage == "install":
             self._install_downloaded_update()
-        elif stage == "check":
+        else:
             self._check_app_updates()
 
+    def _set_update_action(self, text: str, *, enabled: bool, stage: str) -> None:
+        self._update_flow_stage = stage
+        button = getattr(self, "_update_action_btn", None)
+        if button is not None:
+            button.setText(text)
+            button.setEnabled(bool(enabled))
+
     def _check_app_updates(self) -> None:
-        """Stage one: check GitHub only. No package is downloaded here."""
+        """Stage one: check release metadata only. No package is downloaded."""
         self._latest_update_info = None
         self._staged_update = None
-        self._set_update_action("checking")
+        self._set_update_action("CHECKING…", enabled=False, stage="checking")
         if hasattr(self, "_app_update_status_lbl"):
             self._app_update_status_lbl.setText(
-                "Checking the latest ORI release. No installer will be downloaded yet."
+                "Checking the latest ORI release. No files are downloaded during this step."
+            )
+            self._app_update_status_lbl.setStyleSheet(
+                f"color: {C.TEXT_DIM}; background: transparent;"
             )
 
         def worker():
@@ -5200,16 +5927,12 @@ class MainWindow(QMainWindow):
         }
         if not data.get("ok"):
             self._finish_update_flow(
-                str(data.get("message") or "Could not check for updates."),
-                success=False,
-                stage="check",
+                str(data.get("message") or "Could not check for updates."), success=False
             )
             return
         if not data.get("update_available"):
             self._finish_update_flow(
-                str(data.get("message") or "ORI is up to date."),
-                success=True,
-                stage="check",
+                str(data.get("message") or "ORI is up to date."), success=True
             )
             return
 
@@ -5218,40 +5941,35 @@ class MainWindow(QMainWindow):
                 "A newer release exists, but its ORI Setup installer or SHA-256 checksum is missing. "
                 "No files were downloaded.",
                 success=False,
-                stage="check",
             )
             return
 
         self._latest_update_info = data
-        self._set_update_action("download")
+        self._set_update_action("DOWNLOAD UPDATE", enabled=True, stage="download")
         if hasattr(self, "_app_update_status_lbl"):
             self._app_update_status_lbl.setText(
-                f"ORI {data.get('latest_version')} is available. Nothing has been downloaded. "
-                "Click DOWNLOAD UPDATE to continue."
+                f"ORI {data.get('latest_version')} is available. Press DOWNLOAD UPDATE to get the verified installer."
             )
             self._app_update_status_lbl.setStyleSheet(
                 f"color: {C.ACC}; background: transparent;"
             )
 
     def _download_checked_update(self) -> None:
-        """Stage two: download the checked Setup executable only on user click."""
+        """Stage two: download only the release that was just checked."""
         info = getattr(self, "_latest_update_info", None)
         if not isinstance(info, dict):
             self._finish_update_flow(
-                "Check for updates first. No download was started.",
-                success=False,
-                stage="check",
+                "Check for updates first. No download was started.", success=False
             )
             return
         self._download_app_update(info)
 
     def _download_app_update(self, info: dict) -> None:
         """Download and verify the already-checked installer off the UI thread."""
-        self._set_update_action("downloading")
+        self._set_update_action("DOWNLOADING…", enabled=False, stage="downloading")
         progress = getattr(self, "_app_update_progress", None)
         progress_label = getattr(self, "_app_update_progress_lbl", None)
         if progress is not None:
-            progress.setRange(0, 100)
             progress.setValue(0)
             progress.setVisible(True)
         if progress_label is not None:
@@ -5259,7 +5977,7 @@ class MainWindow(QMainWindow):
             progress_label.setVisible(True)
         if hasattr(self, "_app_update_status_lbl"):
             self._app_update_status_lbl.setText(
-                f"Downloading ORI {info.get('latest_version')} Setup and verifying SHA-256…"
+                f"Downloading ORI {info.get('latest_version')} Setup. The bar shows actual downloaded bytes."
             )
 
         def worker():
@@ -5267,7 +5985,7 @@ class MainWindow(QMainWindow):
                 from core.app_updater import download_latest_update
                 result = download_latest_update(
                     info,
-                    progress_callback=lambda event: self._app_update_progress_sig.emit(event),
+                    progress_callback=lambda payload: self._app_update_progress_sig.emit(payload),
                 )
             except Exception as exc:
                 result = {
@@ -5279,59 +5997,63 @@ class MainWindow(QMainWindow):
         threading.Thread(target=worker, name="ori-update-download", daemon=True).start()
 
     def _apply_app_update_progress(self, event: object) -> None:
-        data = event if isinstance(event, dict) else {}
+        """Render byte-accurate download progress emitted by the worker thread."""
+        if not isinstance(event, dict):
+            return
         bar = getattr(self, "_app_update_progress", None)
         label = getattr(self, "_app_update_progress_lbl", None)
         if bar is None or label is None:
             return
-        bar.setVisible(True)
-        label.setVisible(True)
-        stage = str(data.get("stage") or "download")
-        downloaded = max(0, int(data.get("downloaded_bytes") or 0))
-        total = max(0, int(data.get("total_bytes") or 0))
-        if stage == "verify":
+        stage = str(event.get("stage") or "download")
+        downloaded = max(0, int(event.get("downloaded_bytes") or 0))
+        total = max(0, int(event.get("total_bytes") or 0))
+        percent = event.get("percent")
+        if stage in ("verify", "verified"):
             bar.setRange(0, 100)
             bar.setValue(100)
-            label.setText("Download complete. Verifying SHA-256…")
+            label.setText("SHA-256 verification complete" if stage == "verified" else "Verifying installer integrity…")
             return
-        if stage == "verified":
-            bar.setRange(0, 100)
-            bar.setValue(100)
-            label.setText("SHA-256 verified. Installer is ready.")
-            return
-        if total > 0:
-            bar.setRange(0, 100)
-            bar.setValue(max(0, min(100, int(data.get("percent") or 0))))
-            label.setText(
-                f"Downloaded {downloaded / (1024 * 1024):.1f} MB of "
-                f"{total / (1024 * 1024):.1f} MB"
-            )
-        else:
+        if percent is None:
             bar.setRange(0, 0)
-            label.setText(f"Downloaded {downloaded / (1024 * 1024):.1f} MB")
+            label.setText(f"Downloaded {downloaded / (1024 * 1024):.1f} MB · total size not reported by server")
+        else:
+            bar.setRange(0, 100)
+            bar.setValue(max(0, min(100, int(percent))))
+            downloaded_mb = downloaded / (1024 * 1024)
+            total_mb = total / (1024 * 1024)
+            label.setText(f"{downloaded_mb:.1f} MB / {total_mb:.1f} MB · {int(percent)}%")
 
     def _apply_app_update_download(self, result: object) -> None:
         data = result if isinstance(result, dict) else {
             "ok": False, "message": "Invalid update download response."
         }
         if not data.get("ok") or not data.get("installer_path"):
+            if hasattr(self, "_app_update_progress"):
+                self._app_update_progress.setRange(0, 100)
+                self._app_update_progress.setValue(0)
+            self._set_update_action("DOWNLOAD UPDATE", enabled=bool(self._latest_update_info), stage="download")
             self._finish_update_flow(
                 str(data.get("message") or "Installer download or SHA-256 verification failed."),
                 success=False,
-                stage="download",
+                keep_stage=True,
             )
             return
 
         self._staged_update = data
-        self._set_update_action("install")
+        if self._installed_setup_build:
+            self._set_update_action("UPDATE NOW", enabled=True, stage="install")
+        else:
+            self._set_update_action("CHECK FOR UPDATES", enabled=True, stage="check")
+
         message = (
             f"ORI {data.get('version') or 'update'} Setup downloaded and SHA-256 verified. "
-            "Click OPEN UPDATE ASSISTANT when you are ready."
         )
-        if not self._installed_setup_build:
+        if self._installed_setup_build:
+            message += "Press UPDATE NOW to open the Windows Setup wizard. The assistant will offer LAUNCH ORI after installation."
+        else:
             message += (
-                " Install ORI once with the official Setup first; automatic in-app installation "
-                "is available for Setup-managed Windows installs."
+                f"Installer saved at: {data.get('installer_path')}. This copy was not installed "
+                "with the Windows Setup package, so run the installer manually."
             )
         if hasattr(self, "_app_update_status_lbl"):
             self._app_update_status_lbl.setText(message)
@@ -5339,42 +6061,45 @@ class MainWindow(QMainWindow):
                 f"color: {C.GREEN if self._installed_setup_build else C.ACC}; background: transparent;"
             )
 
+    def _quit_for_external_helper(self, grace_seconds: float = 6.0) -> None:
+        """Really terminate ORI so an external helper can safely replace its files."""
+        try:
+            self._on_video_close()
+        except Exception:
+            pass
+        try:
+            self.hide()
+        except Exception:
+            pass
+
+        def _watchdog() -> None:
+            time.sleep(max(1.0, float(grace_seconds)))
+            log_diagnostic("ORI did not exit after quit(); forcing exit for the update helper.")
+            os._exit(0)
+
+        threading.Thread(target=_watchdog, name="ori-exit-watchdog", daemon=True).start()
+        QApplication.quit()
+
     def _install_downloaded_update(self) -> None:
-        """Stage three: ask, close ORI, run Setup and verify the new startup."""
+        """Open the interactive Windows Setup wizard for the verified installer."""
         data = getattr(self, "_staged_update", None)
         if not isinstance(data, dict) or not data.get("installer_path"):
-            self._finish_update_flow(
-                "Download and verify an update before installing it.",
-                success=False,
-                stage="check",
-            )
+            self._finish_update_flow("Download and verify an update before installing it.", success=False, stage="check")
             return
         if not self._installed_setup_build:
             self._finish_update_flow(
-                "In-app installation is available after ORI has been installed with ORI-Setup.exe. "
+                "In-app installation is available after ORI has been installed with the official Setup. "
                 "The verified installer is saved and the current application was not changed.",
-                success=False,
-                stage="install",
+                success=False, stage="install",
             )
             return
 
-        reply = QMessageBox.question(
-            self,
-            "Install ORI Update",
-            f"Install ORI {data.get('version') or 'update'} now?\n\n"
-            "ORI will close while the separate Update Assistant installs the new version. "
-            "After verification, it will show a LAUNCH ORI button. Your API key, settings and memory are kept.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if reply != QMessageBox.StandardButton.Yes:
-            return
-
-        self._set_update_action("installing")
+        # Clicking UPDATE NOW is the user's confirmation; remove the redundant restart prompt.
+        self._set_update_action("STARTING INSTALLER…", enabled=False, stage="installing")
         if hasattr(self, "_app_update_status_lbl"):
             self._app_update_status_lbl.setText(
-                "Opening ORI Update Assistant. ORI will close; the assistant will show installation "
-                "status, verify the installed version and then offer LAUNCH ORI."
+                "Opening the ORI Windows Setup wizard. Follow its on-screen steps and watch its "
+                "installation progress. After Setup finishes, the Update Assistant will show LAUNCH ORI."
             )
         try:
             from core.app_updater import schedule_windows_update
@@ -5385,68 +6110,29 @@ class MainWindow(QMainWindow):
             )
             if not scheduled.get("ok"):
                 self._finish_update_flow(
-                    str(scheduled.get("message") or "Could not start the update installer."),
-                    success=False,
-                    stage="install",
+                    str(scheduled.get("message") or "Could not open the ORI Setup wizard."),
+                    success=False, stage="install",
                 )
                 return
             if hasattr(self, "_app_update_status_lbl"):
-                self._app_update_status_lbl.setText(str(scheduled.get("message") or (
-                    "Update Assistant opened. It will offer LAUNCH ORI after installation is verified."
-                )))
-            QApplication.quit()
+                self._app_update_status_lbl.setText(
+                    "Update Assistant opened. ORI is closing now. Complete the Windows Setup wizard; "
+                    "then press LAUNCH ORI in the assistant."
+                )
+            self._quit_for_external_helper()
         except Exception as exc:
             self._finish_update_flow(
-                f"Could not start the update installer: {type(exc).__name__}: {exc}",
-                success=False,
-                stage="install",
-            )
-
-    def _uninstall_ori(self) -> None:
-        """Open the registered ORI uninstaller after a clear data-retention notice."""
-        if not self._installed_setup_build:
-            QMessageBox.information(
-                self, "Uninstall ORI",
-                "This copy was not installed with ORI Setup. Install the official Windows "
-                "Setup package before using the in-app uninstall button.",
-            )
-            return
-        reply = QMessageBox.question(
-            self,
-            "Uninstall ORI",
-            "This removes ORI and its shortcuts from this Windows account.\n\n"
-            "Your API key, preferences and long-term memory will remain in "
-            "%LOCALAPPDATA%\\ORI, so reinstalling ORI can restore them. "
-            "The uninstall process does not erase that personal data.\n\n"
-            "Continue to the Windows uninstall wizard?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if reply != QMessageBox.StandardButton.Yes:
-            return
-        try:
-            from core.app_updater import schedule_uninstall
-            result = schedule_uninstall()
-            if not result.get("ok"):
-                QMessageBox.warning(
-                    self, "Uninstall ORI", str(result.get("message") or "Could not start the uninstaller.")
-                )
-                return
-            self._log_sig.emit(
-                "SYS: ORI uninstall wizard is starting. Personal data under LocalAppData\\ORI is being kept."
-            )
-            QApplication.quit()
-        except Exception as exc:
-            QMessageBox.warning(
-                self, "Uninstall ORI",
-                f"Could not start the uninstaller: {type(exc).__name__}: {exc}",
+                f"Could not open the ORI Setup wizard: {type(exc).__name__}: {exc}",
+                success=False, stage="install",
             )
 
     def _finish_update_flow(
-        self, message: str, *, success: bool, stage: str = "check"
+        self, message: str, *, success: bool, keep_stage: bool = False
     ) -> None:
-        self._set_update_action(stage)
-        if not success:
+        if not keep_stage:
+            self._latest_update_info = None
+            self._staged_update = None
+            self._set_update_action("CHECK FOR UPDATES", enabled=True, stage="check")
             progress = getattr(self, "_app_update_progress", None)
             progress_label = getattr(self, "_app_update_progress_lbl", None)
             if progress is not None:
@@ -5470,12 +6156,22 @@ class MainWindow(QMainWindow):
         if key and cfg.get("gemini_key_verified"):
             self._gemini_status.setText("CONNECTED · Google AI Studio key verified.")
             self._gemini_status.setStyleSheet(f"color: {C.GREEN}; background: transparent;")
+            pill_text, pill_color = "● CONNECTED", C.GREEN
         elif key:
             self._gemini_status.setText("KEY SAVED · Verify the connection before using live AI.")
             self._gemini_status.setStyleSheet(f"color: {C.ACC}; background: transparent;")
+            pill_text, pill_color = "● VERIFY KEY", C.ACC
         else:
             self._gemini_status.setText("NOT CONNECTED · Add a Google AI Studio API key to start ORI.")
             self._gemini_status.setStyleSheet(f"color: {C.ACC}; background: transparent;")
+            pill_text, pill_color = "● SETUP NEEDED", C.ACC
+        pill = getattr(self, "_settings_status_pill", None)
+        if pill is not None:
+            pill.setText(pill_text)
+            pill.setStyleSheet(
+                f"color: {pill_color}; background: rgba(2, 22, 11, 170); "
+                f"border: 1px solid {C.BORDER_B}; border-radius: 9px; padding: 4px 11px;"
+            )
 
     def _confirm_location_data_sharing(self) -> bool:
         reply = QMessageBox.question(
@@ -5685,6 +6381,8 @@ class MainWindow(QMainWindow):
                 "weather_latitude", "weather_longitude", "weather_city",
                 "weather_region", "weather_country", "weather_location_label",
                 "weather_location_source", "weather_last_updated",
+                "weather_last_temp_c", "weather_last_apparent_c",
+                "weather_last_condition", "weather_last_reading_at",
             ),
         )
         self._set_weather_top_off(
@@ -5713,6 +6411,35 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_top_weather_lbl"):
             self._top_weather_lbl.setText(label)
             self._top_weather_lbl.setToolTip(tooltip)
+
+    def _restore_cached_weather(self, stale_note: str = "") -> bool:
+        """Show the last good reading immediately while a refresh is in flight.
+
+        A weather chip that goes blank for the first seconds after launch looks
+        broken. The last temperature, condition and locality are saved beside
+        the coordinates so the chip can be restored from config before the
+        network answers, marked stale if the refresh later fails.
+        """
+        cfg = _read_full_config()
+        if not cfg.get("weather_enabled"):
+            return False
+        try:
+            temp = float(cfg.get("weather_last_temp_c"))
+        except (TypeError, ValueError):
+            return False
+        if not (-90.0 <= temp <= 60.0):
+            return False
+        city = str(cfg.get("weather_city") or cfg.get("weather_location_label") or "Saved area")
+        condition = str(cfg.get("weather_last_condition") or "saved conditions")
+        updated = str(cfg.get("weather_last_updated") or cfg.get("weather_last_reading_at") or "unknown time")
+        if hasattr(self, "_top_weather_lbl"):
+            self._top_weather_lbl.setText(f"{temp:.1f}°C · {city}")
+            suffix = f"\nRefresh failed: {stale_note}" if stale_note else ""
+            self._top_weather_lbl.setToolTip(
+                f"{city}: {temp:.1f}°C · {condition}\n"
+                f"Last successful reading: {updated}.{suffix}"
+            )
+        return True
 
     def _launch_weather_worker(self, mode: str, city: str = "") -> None:
         if self._weather_busy:
@@ -5801,8 +6528,15 @@ class MainWindow(QMainWindow):
     def _refresh_weather_if_enabled(self) -> None:
         cfg = _read_full_config()
         if cfg.get("location_prompt_decision") == "accepted":
+            # Device location runs through its own consent flow; still show
+            # the cached chip meanwhile if weather itself was enabled.
+            if cfg.get("weather_enabled"):
+                self._restore_cached_weather()
             return
         if cfg.get("weather_enabled"):
+            # Paint the saved reading first, then replace it when Open-Meteo
+            # answers. This is what stops the chip reading "WX …" at startup.
+            self._restore_cached_weather()
             self._launch_weather_worker("refresh")
         else:
             self._set_weather_top_off()
@@ -5827,7 +6561,9 @@ class MainWindow(QMainWindow):
         self._weather_write_config(
             {"weather_enabled": False},
             remove=("weather_latitude", "weather_longitude", "weather_city", "weather_region",
-                    "weather_country", "weather_location_label", "weather_location_source", "weather_last_updated"),
+                    "weather_country", "weather_location_label", "weather_location_source",
+                    "weather_last_updated", "weather_last_temp_c", "weather_last_apparent_c",
+                    "weather_last_condition", "weather_last_reading_at"),
         )
         self._set_weather_top_off()
         if hasattr(self, "_weather_status_lbl"):
@@ -5851,50 +6587,90 @@ class MainWindow(QMainWindow):
                               ("city", getattr(self, "_weather_city_btn", None)),
                               ("refresh", getattr(self, "_weather_refresh_btn", None))):
             if _button is not None:
-                _button.setText(self._weather_button_texts.get(_key, _button.text()))
+                _button.setText(
+                    getattr(self, "_weather_button_texts", {}).get(_key, _button.text())
+                )
         if not result.get("ok"):
             error = str(result.get("error") or "Unknown weather error")
             cfg_after_error = _read_full_config()
+            prior_time = str(cfg_after_error.get("weather_last_updated") or "never")
             if hasattr(self, "_weather_status_lbl"):
-                prior_time = str(cfg_after_error.get("weather_last_updated") or "never")
                 self._weather_status_lbl.setText(
                     "WEATHER REFRESH FAILED · " + error +
-                    (f"\nPrevious estimate retained; last successful update: {prior_time}." if cfg_after_error.get("weather_enabled") else "")
+                    (f"\nPrevious reading retained; last successful update: {prior_time}."
+                     if cfg_after_error.get("weather_enabled") else "")
                 )
             if cfg_after_error.get("weather_enabled"):
-                # Do not leave a failed refresh looking like live/current data.
-                location = str(cfg_after_error.get("weather_city") or "saved area")
-                prior_time = str(cfg_after_error.get("weather_last_updated") or "unknown time")
-                self._set_weather_top_off(
-                    "WX STALE",
-                    f"Saved weather for {location} may be stale. Last successful update: {prior_time}.\nRefresh failed: {error}"
-                )
+                # Keep the last good temperature visible but state plainly in
+                # the tooltip that it is no longer live.
+                if not self._restore_cached_weather(error):
+                    location = str(cfg_after_error.get("weather_city") or "saved area")
+                    self._set_weather_top_off(
+                        "WX STALE",
+                        f"Saved weather for {location} may be stale. "
+                        f"Last successful update: {prior_time}.\nRefresh failed: {error}"
+                    )
             else:
                 self._set_weather_top_off("WX ERR", "Weather could not be loaded: " + error)
             if hasattr(self, "_settings_page_status"):
                 self._settings_page_status.setText("WEATHER REFRESH FAILED: " + error)
             return
 
+        # Validate numerically before writing any of it into config. A broken
+        # provider response must not overwrite a good saved reading.
+        try:
+            temp = float(result["temperature_c"])
+            latitude = float(result["latitude"])
+            longitude = float(result["longitude"])
+        except (KeyError, TypeError, ValueError):
+            error = "Weather provider returned incomplete temperature or coordinates."
+            if hasattr(self, "_weather_status_lbl"):
+                self._weather_status_lbl.setText("WEATHER UPDATE REJECTED · " + error)
+            self._restore_cached_weather(error)
+            return
+        if not (-90.0 <= temp <= 60.0) or not (
+            -90.0 <= latitude <= 90.0 and -180.0 <= longitude <= 180.0
+        ):
+            error = "Weather provider returned values outside a plausible range."
+            if hasattr(self, "_weather_status_lbl"):
+                self._weather_status_lbl.setText("WEATHER UPDATE REJECTED · " + error)
+            self._restore_cached_weather(error)
+            return
+
+        def _optional_float(value):
+            try:
+                converted = float(value)
+            except (TypeError, ValueError):
+                return None
+            return converted
+
         city = str(result.get("city") or "Selected area")
         region = str(result.get("region") or "")
         country = str(result.get("country") or "")
         label = str(result.get("location_label") or ", ".join(p for p in (city, region, country) if p))
-        temp = float(result["temperature_c"])
-        feels = result.get("apparent_temperature_c")
-        humidity = result.get("relative_humidity")
-        wind = result.get("wind_speed_kmh")
+        feels = _optional_float(result.get("apparent_temperature_c"))
+        humidity = _optional_float(result.get("relative_humidity"))
+        wind = _optional_float(result.get("wind_speed_kmh"))
+        condition = str(result.get("condition") or "Current conditions")
         mode = str(result.get("request_mode") or "refresh")
         location_source = str(result.get("location_source") or "saved area")
+        updated_at = time.strftime("%Y-%m-%d %H:%M:%S")
         patch = {
             "weather_enabled": True,
-            "weather_latitude": float(result["latitude"]),
-            "weather_longitude": float(result["longitude"]),
+            "weather_latitude": latitude,
+            "weather_longitude": longitude,
             "weather_city": city,
             "weather_region": region,
             "weather_country": country,
             "weather_location_label": label,
             "weather_location_source": location_source,
-            "weather_last_updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "weather_last_updated": updated_at,
+            # Last good reading, used to restore the chip before the next
+            # network refresh finishes.
+            "weather_last_temp_c": temp,
+            "weather_last_apparent_c": feels,
+            "weather_last_condition": condition,
+            "weather_last_reading_at": updated_at,
         }
         self._weather_write_config(patch)
         if mode == "ip" and hasattr(self, "_weather_enable_btn"):
@@ -5906,26 +6682,34 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_weather_city_input") and mode == "city":
             self._weather_city_input.setText(city)
         if hasattr(self, "_top_weather_lbl"):
-            display = f"WX {temp:.0f}° · {city}"
+            # One decimal place and °C make it a measurement, not an estimate.
+            # The chip is wide enough for the locality, and only unusually long
+            # names are elided.
+            display = f"{temp:.1f}°C · {city}"
             fm = self._top_weather_lbl.fontMetrics()
-            display = fm.elidedText(display, Qt.TextElideMode.ElideRight, self._top_weather_lbl.width() - 8)
-            self._top_weather_lbl.setText(display)
-            self._top_weather_lbl.setToolTip(
-                f"{label}: {temp:.1f}°C · {result.get('condition', 'Current conditions')}\n"
-                f"Feels like: {feels if feels is not None else 'N/A'}°C · Humidity: {humidity if humidity is not None else 'N/A'}% · "
-                f"Wind: {wind if wind is not None else 'N/A'} km/h\n"
-                f"Source: Open-Meteo · locality: OpenStreetMap contributors · location method: {location_source}."
+            display = fm.elidedText(
+                display, Qt.TextElideMode.ElideRight,
+                max(40, self._top_weather_lbl.width() - 10),
             )
-        details = (
-            f"CURRENT ESTIMATE · {label} · {temp:.1f}°C · {result.get('condition', 'Current conditions')}"
-            f" · feels like {feels:.1f}°C" if feels is not None else
-            f"CURRENT ESTIMATE · {label} · {temp:.1f}°C · {result.get('condition', 'Current conditions')}"
-        )
+            self._top_weather_lbl.setText(display)
+            feels_text = f"{feels:.1f}°C" if feels is not None else "N/A"
+            humidity_text = f"{humidity:.0f}%" if humidity is not None else "N/A"
+            wind_text = f"{wind:.1f} km/h" if wind is not None else "N/A"
+            self._top_weather_lbl.setToolTip(
+                f"{label}: {temp:.1f}°C · {condition}\n"
+                f"Feels like: {feels_text} · Humidity: {humidity_text} · "
+                f"Wind: {wind_text}\n"
+                f"Source: Open-Meteo · locality: OpenStreetMap contributors · "
+                f"location method: {location_source} · updated {updated_at}."
+            )
+        details = f"CURRENT ESTIMATE · {label} · {temp:.1f}°C · {condition}"
+        if feels is not None:
+            details += f" · feels like {feels:.1f}°C"
         if humidity is not None:
             details += f" · humidity {humidity:.0f}%"
         if wind is not None:
             details += f" · wind {wind:.1f} km/h"
-        details += f"\nSource: Open-Meteo · Location: {location_source} · updated {patch['weather_last_updated']}"
+        details += f"\nSource: Open-Meteo · Location: {location_source} · updated {updated_at}"
         if hasattr(self, "_weather_status_lbl"):
             self._weather_status_lbl.setText(details)
         if hasattr(self, "_settings_page_status"):
@@ -5996,6 +6780,15 @@ class MainWindow(QMainWindow):
         if self._overlay is not None:
             self._overlay.hide()
             self._overlay = None
+
+    def _open_assistant_settings(self):
+        from core.assistant_settings import AssistantSettings
+        panel = getattr(self, "_assistant_settings", None)
+        if panel is None:
+            panel = self._assistant_settings = AssistantSettings(self)
+        panel.show()
+        panel.raise_()
+        panel.activateWindow()
 
     def _save_identity_and_voice(self):
         from memory.config_manager import save_assistant_config, get_voice, save_voice
@@ -6205,7 +6998,7 @@ class MainWindow(QMainWindow):
             sub_lay = QVBoxLayout(sub)
             sub_lay.setContentsMargins(10, 10, 10, 10)
             sub_lay.setSpacing(7)
-            heading = QLabel(str(sec.get("title") or ns).upper())
+            heading = QLabel(str(sec.get("title") or ns).replace("_", " ").replace("-", " ").upper())
             heading.setFont(QFont(UI_FONT, 8, QFont.Weight.Bold))
             heading.setStyleSheet(f"color: {C.PRI}; background: transparent; border: none;")
             sub_lay.addWidget(heading)
@@ -6235,24 +7028,26 @@ class MainWindow(QMainWindow):
                     ctrl = self._settings_input("" if stored is None else str(stored), password=(ftype == "password"))
                     if field.get("placeholder"):
                         ctrl.setPlaceholderText(str(field["placeholder"]))
-                self._settings_line(sub_lay, str(field.get("label") or key), ctrl, 150)
+                self._settings_line(
+                    sub_lay, str(field.get("label") or key).replace("_", " ").replace("-", " "), ctrl, 150
+                )
                 widgets[key] = (ctrl, ftype)
             self._plugin_inline_widgets[ns] = {"fields": widgets, "schema": sec}
             actions = QHBoxLayout()
-            save = self._settings_button("SAVE " + ns.upper(), primary=True)
+            save = self._settings_button("SAVE " + ns.replace("_", " ").replace("-", " ").upper(), primary=True)
             self._plugin_inline_widgets[ns]["save_button"] = save
             save.clicked.connect(lambda _=False, namespace=ns: self._save_inline_plugin(namespace))
             for _ctrl, _ftype in widgets.values():
                 if _ftype == "choice":
-                    _ctrl.currentIndexChanged.connect(lambda *_args, b=save, label="SAVE " + ns.upper(): b.setText(label))
+                    _ctrl.currentIndexChanged.connect(lambda *_args, b=save, label="SAVE " + ns.replace("_", " ").replace("-", " ").upper(): b.setText(label))
                 elif _ftype == "toggle":
-                    _ctrl.toggled.connect(lambda *_args, b=save, label="SAVE " + ns.upper(): b.setText(label))
+                    _ctrl.toggled.connect(lambda *_args, b=save, label="SAVE " + ns.replace("_", " ").replace("-", " ").upper(): b.setText(label))
                 else:
-                    _ctrl.textChanged.connect(lambda *_args, b=save, label="SAVE " + ns.upper(): b.setText(label))
+                    _ctrl.textChanged.connect(lambda *_args, b=save, label="SAVE " + ns.replace("_", " ").replace("-", " ").upper(): b.setText(label))
             actions.addWidget(save)
             action = sec.get("action")
             if isinstance(action, dict) and callable(action.get("run")):
-                test = self._settings_button(str(action.get("label") or "TEST CONNECTION"))
+                test = self._settings_button(str(action.get("label") or "TEST CONNECTION").replace("_", " ").replace("-", " "))
                 test.clicked.connect(lambda _=False, namespace=ns: self._test_inline_plugin(namespace))
                 actions.addWidget(test)
             actions.addStretch(1)
@@ -6415,9 +7210,14 @@ class MainWindow(QMainWindow):
         self._file_hint.setWordWrap(True)
         lay.addWidget(self._file_hint)
 
-        self._interrupt_btn = QPushButton("✋  INTERRUPT  [ESC]")
-        self._interrupt_btn.setFixedHeight(34)
-        self._interrupt_btn.setFont(QFont(UI_FONT, 8, QFont.Weight.Bold))
+        self._interrupt_btn = QPushButton("")
+        self._interrupt_btn.setFixedSize(44, 34)
+        self._interrupt_btn.setToolTip("Interrupt ORI speech immediately (Esc)")
+        self._interrupt_btn.setAccessibleName("Stop voice")
+        self._interrupt_btn.setIconSize(QSize(18, 18))
+        _stop_icon = CONFIG_DIR / "voice-stop.svg"
+        if _stop_icon.exists():
+            self._interrupt_btn.setIcon(QIcon(str(_stop_icon)))
         self._interrupt_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._interrupt_btn.setStyleSheet(f"""
             QPushButton {{
@@ -6432,15 +7232,17 @@ class MainWindow(QMainWindow):
             }}
         """)
         self._interrupt_btn.clicked.connect(self._do_interrupt)
-        lay.addWidget(self._interrupt_btn)
+        lay.addWidget(self._interrupt_btn, alignment=Qt.AlignmentFlag.AlignLeft)
 
-        self._mute_btn = QPushButton("🎙  MICROPHONE ACTIVE")
-        self._mute_btn.setFixedHeight(30)
-        self._mute_btn.setFont(QFont(UI_FONT, 8, QFont.Weight.Bold))
+        self._mute_btn = QPushButton("")
+        self._mute_btn.setFixedSize(44, 30)
+        self._mute_btn.setToolTip("Microphone is active. Click to mute (F4).")
+        self._mute_btn.setAccessibleName("Microphone")
+        self._mute_btn.setIconSize(QSize(18, 18))
         self._mute_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._mute_btn.clicked.connect(self._toggle_mute)
         self._style_mute_btn()
-        lay.addWidget(self._mute_btn)
+        lay.addWidget(self._mute_btn, alignment=Qt.AlignmentFlag.AlignLeft)
 
         return outer
 
@@ -6659,35 +7461,65 @@ class MainWindow(QMainWindow):
             self._place_drawer(self._ctrl_drawer, left)
 
     def _build_input_row(self) -> QHBoxLayout:
-        row = QHBoxLayout(); row.setSpacing(8)
-        row.setContentsMargins(0, 0, 0, 0)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.setContentsMargins(2, 0, 2, 0)
+
+        # A true single-line composer keeps the Home layout fixed. It never
+        # expands on focus, on typing, or when a long message is pasted.
         self._input = QLineEdit()
-        self._input.setPlaceholderText("Talk to ORI or type a message…")
+        self._input.setObjectName("OriMessageInput")
+        self._input.setPlaceholderText("Message ORI…")
         self._input.setFont(QFont(UI_FONT, 11))
-        self._input.setFixedHeight(40)
+        self._input.setFixedHeight(38)
+        self._input.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        self._input.setClearButtonEnabled(False)
         self._input.setStyleSheet(f"""
-            QLineEdit {{
-                background: transparent; color: {C.WHITE};
-                border: none; padding: 3px 4px;
+            QLineEdit#OriMessageInput {{
+                background: rgba(0, 0, 0, 0);
+                color: {C.WHITE};
+                border: 1px solid transparent;
+                border-radius: 7px;
+                padding: 0 10px;
                 selection-background-color: {C.PRI_DIM};
             }}
+            QLineEdit#OriMessageInput:focus {{
+                background: rgba(0, 10, 5, 120);
+                border: 1px solid {C.BORDER_B};
+            }}
+            QLineEdit#OriMessageInput::placeholder {{ color: {C.TEXT_DIM}; }}
         """)
         self._input.returnPressed.connect(self._send)
-        row.addWidget(self._input)
+        row.addWidget(self._input, stretch=1)
 
         send = QPushButton("➤")
-        send.setFixedSize(36, 36)
-        send.setFont(QFont(UI_FONT, 11, QFont.Weight.Bold))
+        send.setObjectName("OriSendMessageButton")
+        send.setFixedSize(40, 38)
+        send.setFont(QFont(UI_FONT, 12, QFont.Weight.Bold))
         send.setCursor(Qt.CursorShape.PointingHandCursor)
+        send.setToolTip("Send message (Enter)")
         send.setStyleSheet(f"""
-            QPushButton {{
-                background: rgba(4, 20, 10, 220); color: {C.PRI};
-                border: 1px solid {C.BORDER_B}; border-radius: 2px;
+            QPushButton#OriSendMessageButton {{
+                background: rgba(7, 30, 16, 230);
+                color: {C.PRI};
+                border: 1px solid {C.BORDER_B};
+                border-radius: 8px;
+                padding: 0;
             }}
-            QPushButton:hover {{ background: {C.PRI_DIM}; color: {C.BG}; border: 1px solid {C.PRI}; }}
+            QPushButton#OriSendMessageButton:hover {{
+                background: {C.PRI_DIM};
+                color: {C.BG};
+                border-color: {C.PRI};
+            }}
+            QPushButton#OriSendMessageButton:pressed {{
+                background: {C.PRI};
+                color: {C.BG};
+            }}
         """)
         send.clicked.connect(self._send)
-        row.addWidget(send)
+        row.addWidget(send, alignment=Qt.AlignmentFlag.AlignVCenter)
         return row
 
     def _build_content_panel(self) -> QWidget:
@@ -6810,7 +7642,11 @@ class MainWindow(QMainWindow):
     # A shape carries it in every language, and shape plus colour still reads
     # for someone who cannot separate red from amber. What the marks mean
     # arrives the way everything else does: ORI says it out loud.
-    _REVIEW_MARKS = {"serious": ("RED", "▲"), "caution": ("ACC2", "●"), "note": ("PRI_DIM", "·")}
+    _REVIEW_MARKS: ClassVar[Mapping[str, tuple[str, str]]] = MappingProxyType({
+        "serious": ("RED", "▲"),
+        "caution": ("ACC2", "●"),
+        "note": ("PRI_DIM", "·"),
+    })
 
     @staticmethod
     def _esc(s) -> str:
@@ -6830,7 +7666,7 @@ class MainWindow(QMainWindow):
         for f in (findings or []):
             key, mark = self._REVIEW_MARKS.get(f.get("severity"), ("PRI_DIM", "·"))
             colour = getattr(C, key)
-            parts.append(f'<div style="margin-bottom:11px;">')
+            parts.append('<div style="margin-bottom:11px;">')
             parts.append(
                 f'<span style="color:{colour}; font-weight:bold;">{mark}</span> '
                 f'<span style="color:{C.WHITE}; font-weight:bold;">'
@@ -7908,43 +8744,50 @@ class MainWindow(QMainWindow):
                 pass
 
     def _style_mute_btn(self):
+        """Icon-only microphone control: the glyph carries mute state."""
         _mic_icon = CONFIG_DIR / ("microphone-muted.svg" if self._muted else "microphone-on.svg")
         if _mic_icon.exists():
             _mic_qicon = QIcon(str(_mic_icon))
             for _target in (getattr(self, "_mute_btn", None), getattr(self, "_home_mute_btn", None)):
                 if _target is not None:
                     _target.setIcon(_mic_qicon)
-                    _target.setIconSize(QSize(16, 16))
+                    _target.setIconSize(QSize(18, 18))
+        _tip = ("Microphone is muted. Click to unmute (F4)." if self._muted
+                else "Microphone is active. Click to mute (F4).")
         if self._muted:
-            self._mute_btn.setText("MICROPHONE MUTED")
-            self._mute_btn.setStyleSheet(f"""
-                QPushButton {{ background: #140006; color: {C.MUTED_C};
-                    border: 1px solid {C.MUTED_C}; border-radius: 3px; }}
-            """)
+            for _target in (getattr(self, "_mute_btn", None), getattr(self, "_home_mute_btn", None)):
+                if _target is not None:
+                    _target.setToolTip(_tip)
+                    _target.setAccessibleName("Microphone muted")
+            if hasattr(self, "_mute_btn"):
+                self._mute_btn.setStyleSheet(f"""
+                    QPushButton {{ background: #140006; color: {C.MUTED_C};
+                        border: 1px solid {C.MUTED_C}; border-radius: 3px; }}
+                """)
             if hasattr(self, "_home_mute_btn"):
-                self._home_mute_btn.setText("UNMUTE MIC")
                 self._home_mute_btn.setStyleSheet(f"""
                     QPushButton {{ color: {C.MUTED_C}; background: rgba(22, 0, 8, 210);
                         border: 1px solid {C.MUTED_C}; border-radius: 2px; padding: 0 6px; }}
                     QPushButton:hover {{ background: rgba(50, 0, 15, 230); }}
                 """)
-                self._home_mute_btn.setToolTip("Microphone is muted. Click to unmute (F4).")
         else:
-            self._mute_btn.setText("MICROPHONE ACTIVE")
-            self._mute_btn.setStyleSheet(f"""
-                QPushButton {{ background: #00140a; color: {C.GREEN};
-                    border: 1px solid {C.GREEN}; border-radius: 3px; }}
-                QPushButton:hover {{ background: #001f10; }}
-            """)
+            for _target in (getattr(self, "_mute_btn", None), getattr(self, "_home_mute_btn", None)):
+                if _target is not None:
+                    _target.setToolTip(_tip)
+                    _target.setAccessibleName("Microphone active")
+            if hasattr(self, "_mute_btn"):
+                self._mute_btn.setStyleSheet(f"""
+                    QPushButton {{ background: #00140a; color: {C.GREEN};
+                        border: 1px solid {C.GREEN}; border-radius: 3px; }}
+                    QPushButton:hover {{ background: #001f10; }}
+                """)
             if hasattr(self, "_home_mute_btn"):
-                self._home_mute_btn.setText("MUTE MIC")
                 self._home_mute_btn.setStyleSheet(f"""
                     QPushButton {{ color: {C.PRI}; background: rgba(3, 20, 10, 210);
                         border: 1px solid {C.BORDER_B}; border-radius: 2px; padding: 0 6px; }}
                     QPushButton:hover {{ color: {C.WHITE}; background: {C.PRI_GHO};
                         border-color: {C.PRI}; }}
                 """)
-                self._home_mute_btn.setToolTip("Microphone is active. Click to mute (F4).")
 
     def _send(self):
         txt = self._input.text().strip()
@@ -7969,14 +8812,13 @@ class MainWindow(QMainWindow):
 
     def _apply_local_mode(self) -> None:
         """Mark cloud-only controls inactive when the local text backend is used."""
-        self._sub_lbl.setText("LOCAL AI · SPOKEN REPLIES")
-        for name in ("_mute_btn", "_wake_btn", "_wake_sleep_btn", "_ptt_btn"):
+        self._sub_lbl.setText("LOCAL AI · OLLAMA")
+        for name in ("_wake_btn", "_wake_sleep_btn", "_ptt_btn"):
             button = getattr(self, name, None)
             if button is not None:
                 button.setEnabled(False)
                 button.setToolTip(
-                    "Microphone input, wake word, and push-to-talk are not connected "
-                    "in local mode yet. ORI will speak its text replies aloud."
+                    "Wake word and push-to-talk are unavailable in local mode."
                 )
 
     def _check_config(self) -> bool:
@@ -7985,7 +8827,14 @@ class MainWindow(QMainWindow):
             d = _read_full_config()
             key = str(d.get("gemini_api_key") or "").strip()
             os_name = str(d.get("os_system") or "").strip()
-            return len(key) >= 16 and bool(os_name) and bool(d.get("onboarding_completed", False))
+            salutation = str(d.get("user_salutation") or "").strip()
+            from core.companion import settings
+            return (
+                (len(key) >= 16 or settings().get("offline"))
+                and bool(os_name)
+                and bool(d.get("onboarding_completed", False))
+                and salutation in {"Sir", "Ma'am"}
+            )
         except Exception:
             return False
 
@@ -8007,13 +8856,16 @@ class MainWindow(QMainWindow):
         # Merge instead of replacing the entire config so customization,
         # local-model settings and plugin preferences survive reconfiguration.
         data = _read_full_config()
-        data["gemini_api_key"] = key.strip()
+        from core.companion import save_settings
+        save_settings(offline=not bool(key.strip()))
+        if key.strip():
+            data["gemini_api_key"] = key.strip()
         data["os_system"] = os_name
-        data["assistant_mode"] = "cloud"
+        data["assistant_mode"] = "cloud" if key.strip() else "local"
         data["assistant_name"] = "ORI"
-        data["gemini_key_verified"] = True
+        data["gemini_key_verified"] = bool(key.strip())
         if isinstance(profile, dict):
-            for field in ("user_name", "preferred_language", "conversation_style",
+            for field in ("user_name", "user_salutation", "preferred_language", "conversation_style",
                           "guest_mode", "onboarding_completed"):
                 if field in profile:
                     data[field] = profile[field]
@@ -8041,8 +8893,15 @@ class JarvisUI:
     def __init__(self, size=None):
         self._app = QApplication.instance() or QApplication(sys.argv)
         self._app.setStyle("Fusion")
+        self._app.setApplicationName("ORI")
+        _app_icon_path = CONFIG_DIR / "ori.ico"
+        if _app_icon_path.is_file():
+            _app_icon = QIcon(str(_app_icon_path))
+            self._app.setWindowIcon(_app_icon)
         self.on_state_change = None
         self._win = MainWindow()
+        if _app_icon_path.is_file():
+            self._win.setWindowIcon(_app_icon)
         self._win._activity_publish = self.set_state
         self.root = _RootShim(self._app)
         self._win.show()

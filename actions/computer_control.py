@@ -15,6 +15,7 @@ import time
 import random
 import threading
 from pathlib import Path
+from core.app_paths import get_config_dir
 
 try:
     import regex as _unicode_regex
@@ -22,6 +23,9 @@ except ImportError:
     # Existing installs remain safe: Unicode falls back to a single paste batch.
     _unicode_regex = None
 
+# Keep the optional module attribute present even in headless/minimal installs.
+# This also makes safe dependency substitution possible in automated tests.
+pyautogui = None
 try:
     import pyautogui
     pyautogui.FAILSAFE = True
@@ -68,7 +72,7 @@ def _base_dir() -> Path:
 
 
 _BASE         = _base_dir()
-_CONFIG_PATH  = _BASE / "config" / "api_keys.json"
+_CONFIG_PATH  = get_config_dir() / "api_keys.json"
 _MEMORY_PATH  = _BASE / "memory" / "long_term.json"
 
 def _load_config() -> dict:
@@ -314,12 +318,20 @@ def _smart_type(text: str, clear_first: bool = True) -> str:
 
 
 def _click(x=None, y=None, button: str = "left", clicks: int = 1) -> str:
+    """Click only a known screen coordinate; never guess the current pointer."""
+    if x is None or y is None:
+        return (
+            "No click was performed because screen coordinates are missing. "
+            "Use screen_click with a description of the visible button or element, "
+            "or take a screenshot and provide verified x/y coordinates."
+        )
     _require_pyautogui()
-    if x is not None and y is not None:
-        pyautogui.click(x, y, button=button, clicks=clicks)
-        return f"{'Double-c' if clicks == 2 else 'C'}licked ({x}, {y}) [{button}]"
-    pyautogui.click(button=button, clicks=clicks)
-    return f"Clicked at current position [{button}]"
+    width, height = pyautogui.size()
+    px, py = int(x), int(y)
+    if not (0 <= px < width and 0 <= py < height):
+        return f"No click was performed: ({px}, {py}) is outside the {width}x{height} screen."
+    pyautogui.click(px, py, button=button, clicks=clicks)
+    return f"{'Double-c' if clicks == 2 else 'C'}licked ({px}, {py}) [{button}]"
 
 
 def _hotkey(*keys) -> str:
@@ -542,7 +554,6 @@ def _screen_find(description: str) -> tuple[int, int] | None:
         return None
 
     try:
-        from google import genai
         from google.genai import types as gtypes
 
         _require_pyautogui()
@@ -744,13 +755,25 @@ def computer_control(
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────
 TOOL = {
     "name": "computer_control",
-    "description": "Direct computer control. For type/smart_type/paste, use only literal user-supplied or explicitly confirmed text; never guess or rewrite speech. These actions report keyboard input sent, not verified destination contents. Ask the user to repeat or confirm unclear dictated text before calling them. Window closing is graceful and post-close verified.",
+    "description": (
+        "Direct mouse, keyboard and visible-screen control for the user's computer. "
+        "For an on-screen button or UI element, use screen_click and describe the "
+        "visible target; it captures the screen, finds the target and clicks it. "
+        "For exact coordinates, use click/double_click/right_click only when x AND y "
+        "are known from a fresh screenshot. Never click at an unspecified/current "
+        "pointer position. Use screenshot or screen_find before guessing coordinates. "
+        "Use hotkey/press for keyboard shortcuts and focus_window before interacting "
+        "with a specific app. For type/smart_type/paste, use only literal user-supplied "
+        "or explicitly confirmed text; preserve it exactly. Keyboard/mouse input sent "
+        "does not prove the app accepted it; verify the resulting state when possible. "
+        "Window closing is graceful and post-close verified."
+    ),
     "parameters": {
         "type": "OBJECT",
         "properties": {
             "action": {
                 "type": "STRING",
-                "description": "type | smart_type | click | double_click | right_click | hotkey | press | scroll | move | copy | paste | screenshot | wait | clear_field | focus_window | close_window | screen_find | screen_click | random_data | user_data"
+                "description": "type | smart_type | click | double_click | right_click | hotkey | press | scroll | move | copy | paste | screenshot | wait | clear_field | focus_window | close_window | screen_find | screen_click | random_data | user_data. Use screen_click(description) for visible UI elements; click requires exact x/y."
             },
             "text": {
                 "type": "STRING",
@@ -758,11 +781,11 @@ TOOL = {
             },
             "x": {
                 "type": "INTEGER",
-                "description": "X coordinate"
+                "description": "Exact X pixel from the latest screenshot; required together with y for click actions."
             },
             "y": {
                 "type": "INTEGER",
-                "description": "Y coordinate"
+                "description": "Exact Y pixel from the latest screenshot; required together with x for click actions."
             },
             "keys": {
                 "type": "STRING",

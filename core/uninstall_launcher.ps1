@@ -15,10 +15,16 @@ try {
         throw "ORI uninstaller was not found: $UninstallerPath"
     }
     if (Get-Process -Id $AppPid -ErrorAction SilentlyContinue) {
-        Wait-Process -Id $AppPid -Timeout 120 -ErrorAction SilentlyContinue
+        Wait-Process -Id $AppPid -Timeout 25 -ErrorAction SilentlyContinue
     }
     if (Get-Process -Id $AppPid -ErrorAction SilentlyContinue) {
-        throw "ORI did not close within 120 seconds. Uninstall was not started."
+        # A lingering ORI.exe would make the uninstaller fail on locked files.
+        Write-Output "ORI PID $AppPid did not exit by itself; ending it before uninstalling."
+        try { Stop-Process -Id $AppPid -Force -ErrorAction Stop } catch { }
+        $null = Wait-Process -Id $AppPid -Timeout 15 -ErrorAction SilentlyContinue
+    }
+    if (Get-Process -Id $AppPid -ErrorAction SilentlyContinue) {
+        throw "ORI did not close. Uninstall was not started."
     }
     Write-Output "Launching the ORI uninstall wizard. User data under LocalAppData\ORI is not removed."
     $uninstaller = Start-Process -FilePath $UninstallerPath -ArgumentList @("/LOG=$LogPath") -PassThru -Wait

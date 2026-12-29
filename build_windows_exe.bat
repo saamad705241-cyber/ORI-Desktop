@@ -31,6 +31,17 @@ REM to the executable directory. Never bundle config/api_keys.json or user memor
   --add-data "memory;memory" ^
   --add-data "config\ori.ico;config" ^
   --add-data "config\instagram.svg;config" ^
+  --add-data "config\microphone-on.svg;config" ^
+  --add-data "config\microphone-muted.svg;config" ^
+  --add-data "config\voice-stop.svg;config" ^
+  --add-data "config\settings-gear.svg;config" ^
+  --add-data "config\back-arrow.svg;config" ^
+  --add-data "config\settings-profile.svg;config" ^
+  --add-data "config\settings-audio.svg;config" ^
+  --add-data "config\settings-appearance.svg;config" ^
+  --add-data "config\settings-system.svg;config" ^
+  --add-data "config\settings-phone.svg;config" ^
+  --add-data "config\settings-about.svg;config" ^
   --add-data "config\api_keys.example.json;config" ^
   --add-data "knowledge;knowledge" ^
   --add-data "dashboard;dashboard" ^
@@ -52,6 +63,13 @@ REM to the executable directory. Never bundle config/api_keys.json or user memor
   --collect-all pyperclip ^
   --collect-all pycaw ^
   --collect-all comtypes ^
+  --collect-all onnxruntime ^
+  --collect-all vosk ^
+  --collect-all soundfile ^
+  --collect-all _soundfile_data ^
+  --collect-all pyttsx3 ^
+  --collect-all mediapipe ^
+  --collect-all uiautomation ^
   --collect-all mss ^
   --collect-all wmi ^
   --collect-all win32com ^

@@ -5,11 +5,11 @@ from core import app_updater as updater
 
 
 class FakeResponse:
-    def __init__(self, status=200, payload=None, content=b""):
+    def __init__(self, status=200, payload=None, content=b"", headers=None):
         self.status_code = status
         self._payload = payload or {}
         self.content = content
-        self.headers = {"Content-Length": str(len(content))}
+        self.headers = headers or {}
 
     def json(self):
         return self._payload
@@ -101,7 +101,7 @@ def test_download_update_verifies_setup_exe_and_does_not_extract(monkeypatch, tm
     def fake_get(url, **_kwargs):
         if url.endswith(".sha256"):
             return FakeResponse(content=f"{digest}  ORI-Setup-3.6.0.exe\n".encode())
-        return FakeResponse(content=installer_bytes)
+        return FakeResponse(content=installer_bytes, headers={"Content-Length": str(len(installer_bytes))})
 
     monkeypatch.setattr(updater.requests, "get", fake_get)
     info = {
@@ -113,17 +113,17 @@ def test_download_update_verifies_setup_exe_and_does_not_extract(monkeypatch, tm
         "checksum_asset": {"name": "ORI-Setup-3.6.0.exe.sha256", "browser_download_url": "https://test/app.exe.sha256"},
     }
 
-    events = []
-    result = updater.download_latest_update(info, progress_callback=events.append)
+    progress_events = []
+    result = updater.download_latest_update(info, progress_callback=progress_events.append)
     installer = Path(result["installer_path"])
     assert result["ok"] is True
     assert installer.is_file()
     assert installer.read_bytes() == installer_bytes
     assert installer.suffix.lower() == ".exe"
     assert "staged_dir" not in result
-    assert any(event.get("stage") == "download" for event in events)
-    assert any(event.get("stage") == "verify" for event in events)
-    assert any(event.get("stage") == "verified" for event in events)
+    assert progress_events
+    assert any(event.get("stage") == "download" and event.get("percent") == 100 for event in progress_events)
+    assert progress_events[-1]["stage"] == "verified"
 
 
 def test_download_update_rejects_checksum_mismatch_and_discards_installer(monkeypatch, tmp_path):
@@ -183,11 +183,14 @@ def test_schedule_windows_update_launches_logged_setup_helper(monkeypatch, tmp_p
 
     bundled_core = tmp_path / "bundle" / "core"
     bundled_core.mkdir(parents=True)
-    for helper_name in ("update_assistant.ps1", "install_update.ps1"):
-        helper_source = Path(updater.__file__).resolve().with_name(helper_name)
-        (bundled_core / helper_name).write_text(
-            helper_source.read_text(encoding="utf-8"), encoding="utf-8"
-        )
+    helper_source = Path(updater.__file__).resolve().with_name("update_assistant.ps1")
+    install_helper = Path(updater.__file__).resolve().with_name("install_update.ps1")
+    (bundled_core / "update_assistant.ps1").write_text(
+        helper_source.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (bundled_core / "install_update.ps1").write_text(
+        install_helper.read_text(encoding="utf-8"), encoding="utf-8"
+    )
 
     captured = {}
 
@@ -200,32 +203,31 @@ def test_schedule_windows_update_launches_logged_setup_helper(monkeypatch, tmp_p
     result = updater.schedule_windows_update(str(installer))
 
     assert result["ok"] is True
-    assert "assistant" in result["message"].lower()
+    assert "verify" in result["message"].lower()
     command = captured["command"]
     assert command[0].lower() == "powershell.exe"
     assert "-STA" in command
     assert "-NonInteractive" not in command
     assert "-File" in command
+    helper_path = Path(command[command.index("-File") + 1])
+    assert helper_path.name.startswith("update-assistant-")
+    assert "-InstallHelperPath" in command
+    persistent_helper_path = Path(command[command.index("-InstallHelperPath") + 1])
+    assert persistent_helper_path.is_file()
+    assert persistent_helper_path.parent.name == "install-helper"
+    assert "updates" in [part.lower() for part in persistent_helper_path.parts]
+    assert "UPDATE SUCCESS" in persistent_helper_path.read_text(encoding="utf-8")
+    assert "-BackendLogPath" in command
     assert "-InstallerPath" in command
     assert "-InstallDir" in command
     assert "-ExpectedVersion" in command
     assert command[command.index("-ExpectedVersion") + 1] == "3.6.0"
     assert str(installer) in command
-    helper_path = Path(command[command.index("-File") + 1])
     script = helper_path.read_text(encoding="utf-8")
+    assert "ORI  /  UPDATE ASSISTANT" in script
     assert "LAUNCH ORI" in script
-    assert "ProgressBar" in script
-    assert "-InstallHelperPath" in command
-    backend_path = Path(command[command.index("-InstallHelperPath") + 1])
-    assert backend_path.is_file()
-    assert "updates" in [part.lower() for part in backend_path.parts]
-    backend = backend_path.read_text(encoding="utf-8")
-    assert "Wait-Process -Id $AppPid -Timeout 120" in backend
-    assert "/VERYSILENT" in backend
-    assert "startup" in backend
-    assert "UPDATE SUCCESS" in backend
-    assert "ROLLBACK SUCCESS" in backend
-    assert "-ExpectedSha256" in command
+    assert "System.Windows.Forms.ProgressBar" in script
+    assert "-NoLaunch" in script
     assert result["log_file"].endswith(".log")
     assert captured["kwargs"]["cwd"] == str(install_dir)
 

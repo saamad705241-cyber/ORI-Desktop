@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory = $true)][string]$LogPath,
     [Parameter(Mandatory = $true)][string]$RollbackDir,
     [string]$ExpectedSha256 = "",
+    [switch]$InteractiveSetup,
     [switch]$NoDialog,
     [switch]$NoLaunch
 )
@@ -27,6 +28,62 @@ function Invoke-RobocopyChecked {
     Write-Output "Robocopy completed with code $code."
 }
 
+function Get-InstalledOriProcesses {
+    # Every ORI.exe running from THIS install directory, plus the PID we were
+    # told to wait for (its path may be unreadable while it is shutting down).
+    @(Get-Process -Name "ORI" -ErrorAction SilentlyContinue | Where-Object {
+        $procPath = $null
+        try { $procPath = [string]$_.Path } catch { $procPath = $null }
+        ($_.Id -eq $AppPid) -or (
+            $procPath -and [string]::Equals(
+                [System.IO.Path]::GetFullPath($procPath), $installExe,
+                [System.StringComparison]::OrdinalIgnoreCase)
+        )
+    })
+}
+
+function Wait-OriExit {
+    # Give ORI time to close itself, then end anything that is still holding
+    # the program files. A lingering ORI.exe previously made this helper wait
+    # 120 s, fail, and leave the user on the old version without a restart.
+    Write-Output "Waiting up to 20 seconds for ORI PID $AppPid to exit."
+    $closeDeadline = (Get-Date).AddSeconds(20)
+    while ((Get-Date) -lt $closeDeadline -and (Get-Process -Id $AppPid -ErrorAction SilentlyContinue)) {
+        Start-Sleep -Milliseconds 250
+    }
+    if (Get-Process -Id $AppPid -ErrorAction SilentlyContinue) {
+        Write-Output "ORI has not exited after its close request. Asking its main window to close."
+        try {
+            $oldAppProcess = Get-Process -Id $AppPid -ErrorAction Stop
+            if ($oldAppProcess.MainWindowHandle -ne 0) { [void]$oldAppProcess.CloseMainWindow() }
+        } catch { Write-Output "Graceful close request failed: $($_.Exception.Message)" }
+        Wait-Process -Id $AppPid -Timeout 8 -ErrorAction SilentlyContinue
+    }
+    if (Get-Process -Id $AppPid -ErrorAction SilentlyContinue) {
+        Write-Output "ORI is still running after the explicit update request. Closing only the recorded ORI PID."
+        Stop-Process -Id $AppPid -Force -ErrorAction Stop
+        Wait-Process -Id $AppPid -Timeout 8 -ErrorAction SilentlyContinue
+    }
+    if (Get-Process -Id $AppPid -ErrorAction SilentlyContinue) {
+        throw "ORI PID $AppPid could not be closed; Setup was not started."
+    }
+    $remaining = Get-InstalledOriProcesses
+    foreach ($proc in $remaining) {
+        Write-Output "ORI process $($proc.Id) did not exit; ending it so the update can proceed."
+        try { Stop-Process -Id $proc.Id -Force -ErrorAction Stop }
+        catch { Write-Output "Could not stop PID $($proc.Id): $($_.Exception.Message)" }
+    }
+    $deadline = (Get-Date).AddSeconds(15)
+    while ((Get-Date) -lt $deadline -and (Get-InstalledOriProcesses).Count -gt 0) {
+        Start-Sleep -Milliseconds 250
+    }
+    if ((Get-InstalledOriProcesses).Count -gt 0) {
+        throw "ORI is still running and could not be closed. Close ORI from Task Manager and try again."
+    }
+    # Windows needs a moment to release file locks held by the exited process.
+    Start-Sleep -Seconds 1
+}
+
 try {
     New-Item -ItemType Directory -Path (Split-Path -Parent $LogPath) -Force | Out-Null
     Start-Transcript -Path $LogPath -Append | Out-Null
@@ -37,37 +94,22 @@ try {
     if ($ExpectedVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw "ExpectedVersion must be a stable MAJOR.MINOR.PATCH value." }
     if ([System.IO.Path]::GetFileName($InstallerPath) -ne "ORI-Setup-$ExpectedVersion.exe") { throw "Installer filename does not match target version $ExpectedVersion." }
     if (!(Test-Path -LiteralPath $InstallerPath -PathType Leaf)) { throw "Verified installer is missing: $InstallerPath" }
-    if (![string]::IsNullOrWhiteSpace($ExpectedSha256)) {
-        if ($ExpectedSha256 -notmatch "^[a-fA-F0-9]{64}$") { throw "ExpectedSha256 is not a valid digest." }
-        $initialHash = (Get-FileHash -LiteralPath $InstallerPath -Algorithm SHA256).Hash
-        if (![string]::Equals($initialHash, $ExpectedSha256, [System.StringComparison]::OrdinalIgnoreCase)) {
-            throw "Installer SHA-256 verification failed before installation."
-        }
-    }
     if (!(Test-Path -LiteralPath $installExe -PathType Leaf)) { throw "Installed ORI.exe is missing: $installExe" }
+    if (![string]::IsNullOrWhiteSpace($ExpectedSha256)) {
+        if ($ExpectedSha256 -notmatch '^[a-fA-F0-9]{64}$') {
+            throw "ExpectedSha256 is not a valid SHA-256 digest."
+        }
+        $installerHash = (Get-FileHash -LiteralPath $InstallerPath -Algorithm SHA256).Hash
+        if (![string]::Equals($installerHash, $ExpectedSha256, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "The installer SHA-256 does not match the verified download. Installation was not started."
+        }
+        Write-Output "Installer SHA-256 verified before any files were changed."
+    }
     if (!(Test-Path -LiteralPath (Join-Path $InstallDir "unins000.exe") -PathType Leaf)) {
         throw "This copy is not registered as an installed ORI setup. Run ORI-Setup.exe once before using in-app updates."
     }
-    $previousUninstallEntry = Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue |
-        Where-Object { $_.DisplayName -eq "ORI Personal AI Desktop Assistant" } |
-        Select-Object -First 1
-    if (!$previousUninstallEntry) {
-        throw "The previous ORI Windows uninstall registration could not be found; update was not started."
-    }
-    $previousUninstallKey = [string]$previousUninstallEntry.PSPath
-    $previousRegisteredVersion = [string]$previousUninstallEntry.DisplayVersion
-    if ([string]::IsNullOrWhiteSpace($previousUninstallKey) -or [string]::IsNullOrWhiteSpace($previousRegisteredVersion)) {
-        throw "The previous ORI Windows uninstall registration is incomplete; update was not started."
-    }
-    Write-Output "Previous Windows registration captured: ORI $previousRegisteredVersion."
 
-    Write-Output "Waiting up to 120 seconds for ORI PID $AppPid to exit."
-    if (Get-Process -Id $AppPid -ErrorAction SilentlyContinue) {
-        Wait-Process -Id $AppPid -Timeout 120 -ErrorAction SilentlyContinue
-    }
-    if (Get-Process -Id $AppPid -ErrorAction SilentlyContinue) {
-        throw "ORI PID $AppPid did not close within 120 seconds."
-    }
+    Wait-OriExit
 
     if (Test-Path -LiteralPath $RollbackDir) { Remove-Item -LiteralPath $RollbackDir -Recurse -Force }
     New-Item -ItemType Directory -Path $RollbackDir -Force | Out-Null
@@ -78,16 +120,28 @@ try {
     $backupReady = $true
 
     if (![string]::IsNullOrWhiteSpace($ExpectedSha256)) {
-        $currentHash = (Get-FileHash -LiteralPath $InstallerPath -Algorithm SHA256).Hash
-        if (![string]::Equals($currentHash, $ExpectedSha256, [System.StringComparison]::OrdinalIgnoreCase)) {
-            throw "Installer SHA-256 changed before execution."
+        # Re-check immediately before execution: a file replaced while the
+        # rollback backup was being taken must not be run.
+        $installerHash = (Get-FileHash -LiteralPath $InstallerPath -Algorithm SHA256).Hash
+        if (![string]::Equals($installerHash, $ExpectedSha256, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "The installer changed after verification and was not started."
         }
     }
-    Write-Output "Running the SHA-256-verified ORI Setup installer silently."
-    $arguments = @(
-        "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-",
-        "/CLOSEAPPLICATIONS", "/DIR=`"$InstallDir`""
-    )
+    if ($InteractiveSetup) {
+        Write-Output "Running the SHA-256-verified ORI Setup installer in interactive wizard mode."
+        $arguments = @(
+            "/CLOSEAPPLICATIONS", "/FORCECLOSEAPPLICATIONS", "/NORESTART", "/SP-",
+            "/DIR=`"$InstallDir`""
+        )
+    }
+    else {
+        Write-Output "Running the SHA-256-verified ORI Setup installer silently (legacy mode)."
+        $arguments = @(
+            "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-",
+            "/CLOSEAPPLICATIONS", "/FORCECLOSEAPPLICATIONS", "/DIR=`"$InstallDir`""
+        )
+    }
+    # In interactive mode the actual Windows Setup wizard remains visible.
     $setup = Start-Process -FilePath $InstallerPath -ArgumentList $arguments -Wait -PassThru
     if ($setup.ExitCode -ne 0) { throw "ORI Setup exited with code $($setup.ExitCode)." }
     if (!(Test-Path -LiteralPath $installExe -PathType Leaf)) { throw "Setup completed but ORI.exe is missing." }
@@ -105,6 +159,8 @@ try {
     Write-Output "Windows uninstall registration confirms ORI $ExpectedVersion."
 
     if ($NoLaunch) {
+        # The visible Update Assistant owns the final Launch ORI action and
+        # performs the same startup-token verification after the user clicks it.
         Write-Output "UPDATE SUCCESS. ORI $ExpectedVersion installed and verified; waiting for the user to launch ORI."
         exit 0
     }
@@ -149,11 +205,6 @@ try {
         }
         Start-Sleep -Seconds 1
     }
-    $newProcess.Refresh()
-    if ($newProcess.HasExited -or !(Get-Process -Id $newProcess.Id -ErrorAction SilentlyContinue)) {
-        throw "Updated ORI exited at the end of the 15-second post-start stability check."
-    }
-    Write-Output "Final process-liveness check passed after the full 15-second stability window."
     Remove-Item -LiteralPath $readyFile -Force -ErrorAction SilentlyContinue
     Write-Output "UPDATE SUCCESS. ORI $ExpectedVersion installed and relaunched from the registered install directory (PID $($newProcess.Id))."
 }
@@ -164,14 +215,23 @@ catch {
         try { Stop-Process -Id $newProcess.Id -Force -ErrorAction Stop; Start-Sleep -Milliseconds 500 }
         catch { Write-Output "Could not stop unverified updated process: $($_.Exception.Message)" }
     }
+    if (!$backupReady -and (Test-Path -LiteralPath $installExe -PathType Leaf)) {
+        # Nothing was replaced yet (for example ORI could not be closed). Do not
+        # leave the user with no application: start the current build again.
+        try {
+            if ((Get-InstalledOriProcesses).Count -eq 0) {
+                Start-Process -FilePath $installExe -WorkingDirectory $InstallDir | Out-Null
+                Write-Output "No files were changed. The current ORI was started again."
+            }
+        }
+        catch { Write-Output "Could not restart the current ORI: $($_.Exception.Message)" }
+    }
     if ($backupReady -and (Test-Path -LiteralPath (Join-Path $RollbackDir "ORI.exe") -PathType Leaf)) {
         try {
             Write-Output "Restoring the previous installed program files."
             Invoke-RobocopyChecked -From $RollbackDir -To $InstallDir -Mirror
-            Set-ItemProperty -LiteralPath $previousUninstallKey -Name DisplayVersion -Value $previousRegisteredVersion
-            Write-Output "Restored Windows uninstall DisplayVersion to $previousRegisteredVersion."
             Start-Process -FilePath $installExe -WorkingDirectory $InstallDir | Out-Null
-            Write-Output "ROLLBACK SUCCESS. Previous ORI files and Windows version registration were restored and launched."
+            Write-Output "ROLLBACK SUCCESS. Previous ORI was restored and launched."
         }
         catch {
             Write-Output "ROLLBACK FAILED: $($_.Exception.Message)"

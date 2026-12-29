@@ -39,7 +39,7 @@ pyperclip
 regex>=2024.11.6,<2027  # Unicode grapheme-safe chunking for Hindi and other scripts
 
 # ── Vision & media ────────────────────────────────────────────────────────────
-pillow>=10,<13
+pillow>=11.2.1,<13
 opencv-python>=4.8,<5
 mss>=9,<11
 
@@ -83,6 +83,7 @@ winrt-Windows.Devices.Geolocation>=3.2,<5; sys_platform == "win32"
 # screen_agent (to aim without a model call), the WhatsApp pair, and
 # game_updater (Steam's install dialog).
 pywinauto;  sys_platform == "win32"
+uiautomation==2.0.29; sys_platform == "win32"  # Desktop Pilot UIA cache
 
 # ── Documents, media & hardware readouts ──────────────────────────────────────
 # Also try/except-guarded at the point of use. They are declared because a
@@ -112,3 +113,9 @@ nvidia-ml-py>=12,<14          # Official NVIDIA NVML bindings; imported as pynvm
 # macOS / Linux OS actions (volume, brightness, reminders) shell out to native
 # tools (pactl / brightnessctl / osascript / systemd), so no extra Python
 # packages are needed there — nothing Windows-specific is ever pulled in.
+
+# ORI 3.7 opt-in speech, speaker filtering and camera gestures
+onnxruntime>=1.20,<2; sys_platform == "win32"
+vosk==0.3.45; sys_platform == "win32"
+mediapipe==0.10.33; sys_platform == "win32"
+soundfile>=0.13.1,<1

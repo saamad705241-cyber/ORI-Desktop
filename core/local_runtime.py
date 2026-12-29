@@ -3,14 +3,15 @@
 This runtime talks to Ollama or an OpenAI-compatible local server through
 core.llm_client. It intentionally does not import or initialise a cloud model.
 The local path accepts typed messages and speaks replies with the operating
-system's installed voice. Microphone input, wake word, and desktop-control tools
-remain in the separate cloud runtime in main.py for this preview.
+system's installed voice. An explicit pilot: prefix routes locally to Windows Pilot with Ollama.
+Ordinary local model responses have no access to desktop tools.
 """
 from __future__ import annotations
 
 import json
 import threading
-from pathlib import Path
+from core.app_paths import get_config_dir
+from core import companion
 from typing import Any
 
 from core.local_tts import speak_local
@@ -31,7 +32,7 @@ to live web search, microphone input, or desktop-control tools. You can speak
 replies aloud through the installed system speech voice. Keep answers concise
 unless the user asks for detail."""
 _MAX_HISTORY_MESSAGES = 16
-_CONFIG_PATH = Path(__file__).resolve().parent.parent / "config" / "api_keys.json"
+_CONFIG_PATH = get_config_dir() / "api_keys.json"
 
 
 def _load_runtime_config() -> dict[str, Any]:
@@ -50,14 +51,30 @@ class LocalAssistantRuntime:
         self._history: list[dict[str, str]] = []
         self._lock = threading.Lock()
         self._busy = False
+        self._interrupted = threading.Event()
         self._config = _load_runtime_config()
+        self._config["tts_engine"] = "system"
+        for field in ("sapi_voice", "tts_rate"):
+            if field in companion.settings():
+                self._config[field] = companion.settings()[field]
         # Spoken replies default on in local mode. A user can opt out by adding
         # "tts_enabled": false to config/api_keys.json.
         self._speech_enabled = bool(self._config.get("tts_enabled", True))
         self.ui.on_text_command = self.handle_text
+        self._config["speech_cancel"] = self._interrupted
+        self.ui.on_interrupt = self.interrupt
+
+    def interrupt(self):
+        from actions.computer_control import request_cancel_current_action
+        self._interrupted.set()
+        request_cancel_current_action()
 
     def start(self) -> None:
         """Announce the active mode without making a model/network call."""
+        if companion.settings().get("vosk_dir"):
+            from core.voice_input import offline_listen
+            threading.Thread(target=offline_listen, args=(self, self.ui.assistant_stop),
+                             daemon=True, name="ori-local-mic").start()
         provider = get_llm_provider()
         _url, model = get_llm_settings()
         self.ui.set_state("LISTENING")
@@ -75,9 +92,13 @@ class LocalAssistantRuntime:
         text = str(text or "").strip()
         if not text:
             return
+        if text.casefold() in {"stop", "cancel", "रुको"}:
+            self.interrupt()
+            return
         if not self._lock.acquire(blocking=False):
             self.ui.write_log("SYS: ORI is still answering the previous message. Try again shortly.")
             return
+        self._interrupted.clear()
         self._busy = True
         threading.Thread(target=self._answer, args=(text,), daemon=True,
                          name="orry-local-chat").start()
@@ -85,6 +106,38 @@ class LocalAssistantRuntime:
     def _answer(self, text: str) -> None:
         try:
             self.ui.set_state("THINKING")
+            if text.casefold().startswith("pilot:"):
+                from actions.computer_control import clear_cancel_request
+                from actions.desktop_pilot import run_pilot
+                clear_cancel_request()
+                self.ui.set_access_indicator("screen", True)
+                self.ui.set_access_indicator("mouse", True)
+                try:
+                    result = run_pilot({"goal": text[6:].strip()}, self.ui, local=True)
+                finally:
+                    self.ui.set_access_indicator("screen", False)
+                    self.ui.set_access_indicator("mouse", False)
+                self.ui.show_content("ORI · DESKTOP PILOT", result)
+                return
+            if text.casefold().startswith("screen:"):
+                self.ui.set_access_indicator("screen", True)
+                try:
+                    result = companion.local_vision(text[7:].strip())
+                finally:
+                    self.ui.set_access_indicator("screen", False)
+                self.ui.show_content("ORI · LOCAL VISION", result)
+                return
+            result = companion.local_command(text)
+            if result is None:
+                result = companion.quick_command(text)
+            if result is not None:
+                self.ui.show_content("ORI · PERSONAL", result)
+                if self._speech_enabled and not self._interrupted.is_set():
+                    try:
+                        speak_local(result, self._config)
+                    except Exception:
+                        self.ui.write_log("SYS: Local speech unavailable.")
+                return
             self._ensure_backend()
             messages = [{"role": "system", "content": _SYSTEM_PROMPT}]
             messages.extend(self._history[-_MAX_HISTORY_MESSAGES:])
@@ -93,6 +146,8 @@ class LocalAssistantRuntime:
             final_text = ""
             streamed_parts: list[str] = []
             for event in call_llm_stream(messages, tools=None, timeout=180):
+                if self._interrupted.is_set():
+                    return
                 kind = event.get("type")
                 if kind == "sentence":
                     part = str(event.get("text") or "").strip()
@@ -107,6 +162,8 @@ class LocalAssistantRuntime:
             if not final_text:
                 raise RuntimeError("The configured model returned an empty response. Try a different model.")
 
+            companion.log_turn("user", text)
+            companion.log_turn("assistant", final_text)
             self._history.extend([
                 {"role": "user", "content": text},
                 {"role": "assistant", "content": final_text},
@@ -118,7 +175,7 @@ class LocalAssistantRuntime:
                 preview = preview[:597] + "..."
             self.ui.write_log(f"ORI: {preview}")
 
-            if self._speech_enabled:
+            if self._speech_enabled and not self._interrupted.is_set():
                 self.ui.set_state("SPEAKING")
                 try:
                     engine_name = speak_local(final_text, self._config)
