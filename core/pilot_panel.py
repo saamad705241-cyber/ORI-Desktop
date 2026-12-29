@@ -1,6 +1,7 @@
 """A non-activating ORI status panel. Qt widgets live on the GUI thread only."""
 
 from PyQt6.QtCore import Qt, pyqtSignal, pyqtSlot
+from PyQt6.QtGui import QTextLayout, QTextOption
 from PyQt6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 
 
@@ -33,7 +34,7 @@ class PilotPanel(QFrame):
         title.setObjectName("title")
         layout.addWidget(title)
         self.message = QLabel()
-        self.message.setWordWrap(True)
+        self.message.setFixedWidth(342)
         self.message.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.message)
         buttons = QHBoxLayout()
@@ -57,15 +58,36 @@ class PilotPanel(QFrame):
     def finish_run(self, run):
         self._finish.emit(run)
 
+    def _wrap(self, text):
+        # QLabel alone clips long, unbroken words. Qt's line offsets use UTF-16.
+        options = QTextOption()
+        options.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        lines = []
+        for paragraph in text.split("\n"):
+            layout = QTextLayout(paragraph, self.message.font())
+            layout.setTextOption(options)
+            data = paragraph.encode("utf-16-le")
+            layout.beginLayout()
+            while (line := layout.createLine()).isValid():
+                line.setLineWidth(self.message.width() - 4)
+                start = 2 * line.textStart()
+                lines.append(data[start:start + 2 * line.textLength()].decode("utf-16-le"))
+            layout.endLayout()
+        return "\n".join(lines)
+
     @pyqtSlot(object, str, object)
     def _render(self, run, text, approval):
         if run.stopped.is_set():
             return
         self.run, self.approval = run, approval
-        self.message.setText(text)
+        self.message.setText(self._wrap(text))
         self.allow.setVisible(approval is not None)
         self.adjustSize()
         screen = QApplication.primaryScreen().availableGeometry()
+        if self.height() > screen.height() - 40:
+            # Never approve a partially hidden preview.
+            self._stop()
+            return
         self.move(screen.right() - self.width() - 16, screen.top() + 20)
         self.show()
 

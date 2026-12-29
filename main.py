@@ -1473,6 +1473,10 @@ class JarvisLive:
                 else:
                     result = f"Unknown tool: {name}"
 
+        except asyncio.CancelledError:
+            if name == "desktop_pilot":
+                request_cancel_current_action()
+            raise
         except Exception as e:
             result = f"Tool '{name}' failed: {e}"
             traceback.print_exc()

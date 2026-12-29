@@ -26,6 +26,12 @@ app.processEvents()
 assert panel.isVisible() and panel.allow.isVisible()
 assert panel.message.textFormat() == Qt.TextFormat.PlainText
 assert panel.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus
+text = "W" * 180 + "📁"
+wrapped = panel._wrap(text)
+assert wrapped.replace(chr(10), "") == text
+assert len(wrapped.splitlines()) > 1
+assert all(panel.message.fontMetrics().horizontalAdvance(line) <= panel.message.width()
+           for line in wrapped.splitlines())
 assert not first.is_set()
 panel.allow.click()
 assert first.is_set() and not panel.allow.isVisible()

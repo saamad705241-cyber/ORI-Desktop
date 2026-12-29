@@ -61,6 +61,8 @@ def integrate(source):
                                 continue'''.replace("RESPONSES", "blocking_responses" if
                                                      "blocking_responses = []" in main.read_text(encoding="utf-8")
                                                      else "fn_responses"))
+    failed = '        except Exception as e:\n            result = f"Tool \'{name}\' failed: {e}"'
+    replace(main, failed, '        except asyncio.CancelledError:\n            if name == "desktop_pilot":\n                request_cancel_current_action()\n            raise\n' + failed)
     requirements = source / "requirements.txt"
     anchor = 'pywinauto;  sys_platform == "win32"'
     replace(requirements, anchor, anchor + '\nuiautomation==2.0.29; sys_platform == "win32"  # Desktop Pilot UIA cache')
