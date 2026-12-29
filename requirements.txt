@@ -118,3 +118,4 @@ nvidia-ml-py>=12,<14          # Official NVIDIA NVML bindings; imported as pynvm
 onnxruntime>=1.20,<2; sys_platform == "win32"
 vosk==0.3.45; sys_platform == "win32"
 mediapipe==0.10.33; sys_platform == "win32"
+soundfile>=0.13.1,<1

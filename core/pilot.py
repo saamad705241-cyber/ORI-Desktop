@@ -256,7 +256,11 @@ class Run:
     def point(self, item):
         self.check()
         self.origin = None
-        self.desktop.glide(item, self.check)
+        self.pointing = True
+        try:
+            self.desktop.glide(item, self.check)
+        finally:
+            self.pointing = False
         self.origin = self.desktop.cursor()
 
     def perform(self, op, item, literal="", *, calculator=False):

@@ -4,6 +4,7 @@ import json
 import re
 import tempfile
 from pathlib import Path
+from core.app_paths import get_config_dir
 
 
 def get_base_dir():
@@ -12,7 +13,7 @@ def get_base_dir():
     return Path(__file__).resolve().parent.parent
 
 BASE_DIR           = get_base_dir()
-API_CONFIG_PATH    = BASE_DIR / "config" / "api_keys.json"
+API_CONFIG_PATH    = get_config_dir() / "api_keys.json"
 DESKTOP            = Path.home() / "Desktop"
 MAX_BUILD_ATTEMPTS = 3
 # Model choice lives in core/gemini.py, and so does the timeout and the

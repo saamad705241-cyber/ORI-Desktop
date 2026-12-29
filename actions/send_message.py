@@ -3,6 +3,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from core.app_paths import get_config_dir
 
 try:
     import pyautogui
@@ -27,7 +28,7 @@ def _base_dir() -> Path:
 def _get_os() -> str:
     try:
         cfg = json.loads(
-            (_base_dir() / "config" / "api_keys.json").read_text(encoding="utf-8")
+            (get_config_dir() / "api_keys.json").read_text(encoding="utf-8")
         )
         return cfg.get("os_system", "windows").lower()
     except Exception:

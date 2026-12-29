@@ -69,14 +69,9 @@ import json
 import sys
 import time
 import threading
-from pathlib import Path
+from core.app_paths import get_config_dir
 
-if getattr(sys, "frozen", False):
-    _BASE = Path(sys.executable).parent
-else:
-    _BASE = Path(__file__).resolve().parent.parent
-
-_KEY_FILE = _BASE / "config" / "api_keys.json"
+_KEY_FILE = get_config_dir() / "api_keys.json"
 
 # Ladders, tried left to right. Change a model HERE and the whole app follows.
 FAST = "fast"      # short classification, extraction, one-line decisions
@@ -297,11 +292,9 @@ def _cooling(model: str) -> bool:
 
 
 def api_key(refresh: bool = False) -> str:
-    """The Gemini key from config/api_keys.json. Cached; never raises."""
+    """Read the active profile so changes take effect without a restart."""
     global _cached_key
     with _key_lock:
-        if _cached_key is not None and not refresh:
-            return _cached_key
         try:
             data = json.loads(_KEY_FILE.read_text(encoding="utf-8"))
             _cached_key = str(data.get("gemini_api_key") or "")

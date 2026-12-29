@@ -28,7 +28,12 @@ class AssistantSettings(QDialog):
             QPushButton {border-radius:5px; background:#254139; padding:8px 12px;}
             QPushButton:hover {background:#31594c;}
             QPushButton#save {background:#75e3b4; color:#0b1914; font-weight:600;}
-            QCheckBox {padding:4px;}
+            QCheckBox {padding:4px; spacing:8px;}
+            QCheckBox::indicator {width:16px; height:16px; border:1px solid #759989; border-radius:4px; background:#0c1412;}
+            QCheckBox::indicator:checked {background:#74ebba; border:2px solid #2b6a53;}
+            QCheckBox:focus {color:#74ebba;}
+            QScrollArea {border:0px;}
+            QTabBar::tab:!selected {background:#14251f; border:none;}
         """)
         self.busy = False
         self.fields = {}
@@ -118,6 +123,7 @@ class AssistantSettings(QDialog):
         button("Clear the PC shared journal", self._clear)
         toggle("telegram_enabled", "Reply to one private Telegram chat")
         hint("The bot replies to /plan and /ask. Telegram receives replies. Chat and bot setup are optional.")
+        toggle("telegram_voice", "Answer private voice notes using Vosk, Ollama and Windows speech")
         edit("telegram_chat", "Private chat ID")
         self.token = QLineEdit()
         self.token.setEchoMode(QLineEdit.EchoMode.Password)
@@ -253,11 +259,14 @@ class AssistantSettings(QDialog):
                 raise ValueError("Select the extracted Vosk model directory.")
             raw = self.routines.toPlainText()
             c.routine_map(raw)
-            if self.token.text().strip():
-                c.store_secret("telegram", self.token.text().strip())
-                self.token.clear()
-            if values["telegram_enabled"] and (not c.secret("telegram") or not values["telegram_chat"].isdigit()):
+            if values["telegram_voice"] and not values["vosk_dir"]:
+                raise ValueError("Select a Vosk speech folder before enabling Telegram voice.")
+            token = self.token.text().strip()
+            if values["telegram_enabled"] and (not (token or c.secret("telegram")) or not values["telegram_chat"].isdigit()):
                 raise ValueError("Enter your private chat ID and bot token.")
+            if token:
+                c.store_secret("telegram", token)
+                self.token.clear()
             c.save_settings(**values, routines=raw)
             self.notice.emit("Saved. Restart ORI for runtime and voice changes.")
         except ValueError as exc:

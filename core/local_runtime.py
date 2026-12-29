@@ -51,6 +51,7 @@ class LocalAssistantRuntime:
         self._history: list[dict[str, str]] = []
         self._lock = threading.Lock()
         self._busy = False
+        self._interrupted = threading.Event()
         self._config = _load_runtime_config()
         self._config["tts_engine"] = "system"
         for field in ("sapi_voice", "tts_rate"):
@@ -60,9 +61,13 @@ class LocalAssistantRuntime:
         # "tts_enabled": false to config/api_keys.json.
         self._speech_enabled = bool(self._config.get("tts_enabled", True))
         self.ui.on_text_command = self.handle_text
-        if getattr(self.ui, "pilot_panel", None) is not None:
-            from actions.computer_control import request_cancel_current_action
-            self.ui.on_interrupt = request_cancel_current_action
+        self._config["speech_cancel"] = self._interrupted
+        self.ui.on_interrupt = self.interrupt
+
+    def interrupt(self):
+        from actions.computer_control import request_cancel_current_action
+        self._interrupted.set()
+        request_cancel_current_action()
 
     def start(self) -> None:
         """Announce the active mode without making a model/network call."""
@@ -87,9 +92,13 @@ class LocalAssistantRuntime:
         text = str(text or "").strip()
         if not text:
             return
+        if text.casefold() in {"stop", "cancel", "रुको"}:
+            self.interrupt()
+            return
         if not self._lock.acquire(blocking=False):
             self.ui.write_log("SYS: ORI is still answering the previous message. Try again shortly.")
             return
+        self._interrupted.clear()
         self._busy = True
         threading.Thread(target=self._answer, args=(text,), daemon=True,
                          name="orry-local-chat").start()
@@ -110,9 +119,24 @@ class LocalAssistantRuntime:
                     self.ui.set_access_indicator("mouse", False)
                 self.ui.show_content("ORI · DESKTOP PILOT", result)
                 return
+            if text.casefold().startswith("screen:"):
+                self.ui.set_access_indicator("screen", True)
+                try:
+                    result = companion.local_vision(text[7:].strip())
+                finally:
+                    self.ui.set_access_indicator("screen", False)
+                self.ui.show_content("ORI · LOCAL VISION", result)
+                return
             result = companion.local_command(text)
+            if result is None:
+                result = companion.quick_command(text)
             if result is not None:
                 self.ui.show_content("ORI · PERSONAL", result)
+                if self._speech_enabled and not self._interrupted.is_set():
+                    try:
+                        speak_local(result, self._config)
+                    except Exception:
+                        self.ui.write_log("SYS: Local speech unavailable.")
                 return
             self._ensure_backend()
             messages = [{"role": "system", "content": _SYSTEM_PROMPT}]
@@ -122,6 +146,8 @@ class LocalAssistantRuntime:
             final_text = ""
             streamed_parts: list[str] = []
             for event in call_llm_stream(messages, tools=None, timeout=180):
+                if self._interrupted.is_set():
+                    return
                 kind = event.get("type")
                 if kind == "sentence":
                     part = str(event.get("text") or "").strip()
@@ -149,7 +175,7 @@ class LocalAssistantRuntime:
                 preview = preview[:597] + "..."
             self.ui.write_log(f"ORI: {preview}")
 
-            if self._speech_enabled:
+            if self._speech_enabled and not self._interrupted.is_set():
                 self.ui.set_state("SPEAKING")
                 try:
                     engine_name = speak_local(final_text, self._config)

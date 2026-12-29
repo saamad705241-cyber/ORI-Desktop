@@ -85,6 +85,13 @@ class PilotPanel(QFrame):
         self.poll.setInterval(50)
         self.poll.timeout.connect(self._tick)
         self.held = False
+        self.ring = QFrame(None, flags.Tool | flags.FramelessWindowHint | flags.WindowStaysOnTopHint |
+                           flags.WindowTransparentForInput | flags.WindowDoesNotAcceptFocus)
+        self.ring.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.ring.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.ring.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
+        self.ring.setFixedSize(18, 18)
+        self.ring.setStyleSheet("QFrame {background:transparent; border:3px solid #ff655d; border-radius:9px;}")
         self._change.connect(self._render)
         self._finish.connect(self._hide)
         QApplication.instance().aboutToQuit.connect(self._stop)
@@ -143,6 +150,12 @@ class PilotPanel(QFrame):
         return False
 
     def _tick(self):
+        if getattr(self.run, "pointing", False):
+            point = QCursor.pos()
+            self.ring.move(point.x() + 7, point.y() + 7)
+            self.ring.show()
+        else:
+            self.ring.hide()
         pressed = self._keys()
         if pressed and not self.held and self.allow.isEnabled() and self.isVisible():
             self._allow()
@@ -182,6 +195,7 @@ class PilotPanel(QFrame):
     def _hide(self, run):
         if self.run is run:
             self.poll.stop()
+            self.ring.hide()
             self.history.clear()
             self.hide()
             self.run = self.approval = None

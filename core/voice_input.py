@@ -142,7 +142,6 @@ def offline_listen(runtime, stop):
     from vosk import Model, KaldiRecognizer
     from core import audio_devices
     from memory.config_manager import get_input_device
-    from actions.computer_control import request_cancel_current_action
 
     ui = runtime.ui
     model_dir = Path(settings().get("vosk_dir", ""))
@@ -155,14 +154,16 @@ def offline_listen(runtime, stop):
         def deliver(data):
             if recognizer.AcceptWaveform(data):
                 spoken = json.loads(recognizer.Result()).get("text", "").strip()
-                if spoken and not runtime._busy and not ui.muted:
-                    if spoken.casefold() in {"stop", "cancel"}:
-                        request_cancel_current_action()
+                if spoken and not ui.muted:
+                    if spoken.casefold() in {"stop", "cancel", "रुको"}:
+                        runtime.interrupt()
+                        return
+                    if runtime._busy:
                         return
                     if spoken.lower().startswith("pilot "):
                         spoken = "pilot: " + spoken[6:]
                     runtime.handle_text(spoken)
-        stream = VoiceStream(deliver, ui.write_log, lambda: not ui.muted and not runtime._busy)
+        stream = VoiceStream(deliver, ui.write_log, lambda: not ui.muted)
         def callback(data, *_):
             stream.push(bytes(data))
         with sd.RawInputStream(samplerate=16000, blocksize=1024, channels=1, dtype="int16",

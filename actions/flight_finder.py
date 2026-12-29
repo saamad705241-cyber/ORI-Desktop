@@ -5,6 +5,7 @@ import subprocess
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
+from core.app_paths import get_config_dir
 
 from config import is_windows, is_mac
 
@@ -15,7 +16,7 @@ def _get_base_dir() -> Path:
 
 
 BASE_DIR        = _get_base_dir()
-API_CONFIG_PATH = BASE_DIR / "config" / "api_keys.json"
+API_CONFIG_PATH = get_config_dir() / "api_keys.json"
 
 
 def _get_api_key() -> str:

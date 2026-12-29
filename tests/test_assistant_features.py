@@ -119,3 +119,75 @@ def test_object_location_rejects_bad_boxes():
     assert mark_object(data.getvalue(), [0, 0, 1001, 900]) is None
     result = mark_object(data.getvalue(), [100, 150, 450, 500])
     assert Image.open(BytesIO(result)).size == (128, 96)
+
+
+def test_telegram_voice_decode_with_generated_opus():
+    import soundfile
+    from core.voice_relay import pcm_16k
+    f = BytesIO()
+    signal = np.sin(np.arange(48000) * 0.03) * 0.4
+    soundfile.write(f, signal, 48000, format="OGG", subtype="OPUS")
+    assert len(pcm_16k(f.getvalue())) == 32000
+    with pytest.raises(ValueError):
+        pcm_16k(b"not a clip")
+
+
+def test_telegram_replies_only_to_configured_private_chat(monkeypatch):
+    import requests
+    c.save_settings(telegram_enabled=True, telegram_chat="12345")
+    monkeypatch.setattr(c, "secret", lambda _: "100:" + "x"*18)
+    client = MagicMock()
+    def event(i, kind, sender):
+        return {"update_id": i, "message": {"text": "/plan", "from": {"id": sender},
+                                           "chat": {"id": 12345, "type": kind}}}
+    client.return_value.json.return_value = {"result": [
+        event(1, "group", 12345), event(2, "private", 67890), event(3, "private", 12345)]}
+    monkeypatch.setattr(requests, "post", client)
+    stopped = MagicMock()
+    stopped.is_set.return_value = False
+    stopped.wait.side_effect = [False, True]
+    c.telegram_worker(stopped, MagicMock())
+    assert client.call_count == 2
+    assert client.call_args.args[0].endswith("/sendMessage")
+    assert client.call_args.kwargs["json"]["chat_id"] == "12345"
+
+
+def test_quick_and_vision_stay_local(monkeypatch):
+    import requests
+    from actions import screen_processor
+    c.save_settings(offline=True, model="vision")
+    assert c.quick_command("volume 120").startswith("Choose")
+    assert c.quick_command("open arbitrary command") is None
+    assert c.quick_command("time")
+    monkeypatch.setattr(screen_processor, "_capture_screen", lambda: (b"test", "image/png"))
+    factory = MagicMock()
+    client = factory.return_value.__enter__.return_value
+    client.post.return_value.status_code = 200
+    client.post.return_value.json.return_value = {"response": "photo"}
+    monkeypatch.setattr(requests, "Session", factory)
+    assert c.local_vision("what?") == "photo"
+    assert client.post.call_args.args[0].startswith("http://127.0.0.1:")
+    assert not client.trust_env and not client.post.call_args.kwargs["allow_redirects"]
+
+
+def test_email_draft_is_only_displayed():
+    from actions.personal_assistant import personal_assistant
+    player = MagicMock()
+    assert "Nothing was sent" in personal_assistant({"action": "draft", "text": "Welcome."}, player)
+    player.show_content.assert_called_once()
+    assert not (c.root() / "journal.sqlite3").exists()
+
+
+def test_runtime_settings_and_key_refresh(tmp_path, monkeypatch):
+    from core import gemini
+    import json
+    key_path = tmp_path / "profile.json"
+    monkeypatch.setattr(gemini, "_KEY_FILE", key_path)
+    monkeypatch.setattr(gemini, "_cached_key", None)
+    for dummy in ("before", "after"):
+        key_path.write_text(json.dumps({"gemini_api_key": dummy}))
+        assert gemini.api_key() == dummy
+    assert c.settings()["guided"] and c.settings()["glide"]
+    assert not c.settings().get("visual") and not c.settings().get("sync")
+    c.save_settings(glide=False)
+    assert not c.settings()["glide"]

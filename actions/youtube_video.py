@@ -4,6 +4,7 @@ import re
 import sys
 import subprocess
 from pathlib import Path
+from core.app_paths import get_config_dir
 from datetime import datetime
 from urllib.parse import quote_plus
 
@@ -42,7 +43,7 @@ def _get_base_dir() -> Path:
 
 
 BASE_DIR        = _get_base_dir()
-API_CONFIG_PATH = BASE_DIR / "config" / "api_keys.json"
+API_CONFIG_PATH = get_config_dir() / "api_keys.json"
 
 HEADERS = {
     "User-Agent": (

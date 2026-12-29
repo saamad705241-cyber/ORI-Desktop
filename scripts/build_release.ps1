@@ -51,6 +51,9 @@ python -m PyInstaller --noconfirm --clean --onedir --windowed `
   --collect-all comtypes `
   --collect-all onnxruntime `
   --collect-all vosk `
+  --collect-all soundfile `
+  --collect-all _soundfile_data `
+  --collect-all pyttsx3 `
   --collect-all mediapipe `
   --collect-all uiautomation `
   --collect-all mss `

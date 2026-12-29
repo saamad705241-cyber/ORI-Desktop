@@ -1,106 +1,48 @@
-# Desktop Pilot for ORI
+# ORI 3.7.0 test guide
 
-Pilot is an opt-in tool for a single Windows window. It uses Windows UI
-Automation to discover controls and activate supported patterns by identity.
-ORI keeps its Gemini Live conversation, waveform, interruption handlers,
-memory, phone dashboard and existing actions.
+Use **Settings → Profile → Assistant Settings** to choose which features to use. The Windows installer upgrades an existing ORI installation in place. Back up your profile before testing, or use a separate Windows account. A test artifact may expire. GitHub Actions lists the download under **ORI CI → Artifacts → ORI-Setup-Windows-x64**. Extract it and run `ORI-Setup-3.7.0.exe`.
 
-## Try it
+## First two checks
 
-1. Start ORI on Windows 10 or 11 with Python 3.12 and the dependencies in
-   `requirements.txt`, or use a build containing this change.
-2. Open Calculator in Standard mode and keep it in front. Say
-   **“ORI, Pilot mode, calculate 12 plus 30.”** For a typed local session
-   enter `pilot: 12 + 30` and switch to Calculator within ten seconds.
-3. Check the proposed task in the Pilot panel. **Allow once** clears the
-   Calculator display and runs that expression. Look for 42 on the display.
-   ORI checks the display independently before reporting a verified value.
-4. Try a second task in a window with accessible buttons or tabs, for example
-   **“ORI, Pilot mode, select the Details tab.”** Review the app and each
-   proposed control. Click **Stop**, press **Esc** or move the mouse by
-   40 pixels while Pilot works to take over. Mouse movement is permitted
-   while the panel is waiting for a decision. ORI's interrupt also cancels.
+1. Open Windows Calculator in Standard mode. Say “ORI, Pilot mode, calculate 12 plus 30.” In local text mode type `pilot: 12 + 30` and switch to Calculator within ten seconds. Review the panel. Approving clears Calculator, enters the digits and reads the display. Check for 42.
+2. Open an app with named tabs. Ask Pilot to select one by name. The panel should follow the display containing the focused window. **Ctrl+Alt+Y** accepts the current preview. **Pause** suspends work and **Resume** continues within the task deadline. **Stop** or **Esc** ends the task. Move the pointer to take over during work. A stopped action can already have affected the target app.
 
-Calculator uses local button IDs for two unsigned integers of up to four
-digits each and one of +, − (use ASCII -), * or ×. It does not need a
-planning request. Voice input still uses the configured Live service.
+## Pilot
 
-## What gets shared
+- Desktop Pilot reads Windows UI Automation labels and text. The initial approval names the planner. Standard sessions allow up to 12 actions over two minutes. Extended sessions allow 48 actions over ten minutes. Approvals expire after 30 seconds. A moved control is eligible for a fresh confirmation only if its native identity still matches. Two recoveries are allowed.
+- Routine navigation allows scrolling and selecting a named tab after the initial task approval. Switch it off for individual prompts. Smooth pointer movement and a red marker can also be turned off. Browser tabs, links and back/forward buttons depend on the browser's accessibility tree.
+- Window switching is opt-in. Approving the first request shares eligible window titles. Each switch and sharing the new window's contents require approval. Windows can reject a focus change.
+- Visual help is opt-in. With unlabeled buttons, each request for an image requires separate approval. All visible content in the target window can be included. Avoid personal or sensitive windows. Check the icon under the pointer before clicking. Use a vision-capable model for this mode.
+- Drag uses two visible list or tree entries in the same window. Filling allows exact, short text in one empty, labeled field and ends the task. Review actual results. Unsupported controls, hidden targets, changed focus and repeated steps on an unchanged screen can stop Pilot. Password fields, sending, payments and destructive changes remain manual. Labels and model predictions can be wrong.
 
-- Voice mode uses the existing Gemini key in ORI's per-user configuration.
-  After approval, the planner receives the goal, application executable name,
-  recent steps and up to 96 visible control labels per view, including some
-  static text. Labels can contain personal information. Use a non-sensitive
-  window. The planner makes additional API calls that can consume quota.
-- Pilot does not capture screenshots or send a raw UI tree. Password controls
-  stop the scan when encountered. The filter for sensitive labels is heuristic.
-  Never use Pilot for secrets, payments or private accounts. Normal ORI
-  transcripts, remote logs and any separately enabled screen watch have their
-  own data flows. Turn screen watch off before a private task.
-- In ORI's local text runtime only, the explicit `pilot:` prefix sends planning
-  requests to Ollama at 127.0.0.1 port 11434 using `llm_model` (default
-  `llama3.2`). Start Ollama with a locally installed model first. There is no
-  cloud fallback in that route. Ordinary local chat cannot invoke Pilot.
-- No separate OpenUltron account, server, Node runtime or NVIDIA key is used.
+## Voice and local mode
 
-## Boundaries and failure handling
+Gemini Live uses the key configured in ORI. Pilot can try the next configured model when a request hits quota. A model failure can still stop a task.
 
-A run expires after 120 seconds or 12 operations. Approval expires after
-30 seconds. Only one run is permitted. The target window, process and
-selected control are checked again after planning and before input. Other
-than local Calculator sequences, every operation needs an individual click
-on the local panel. The planner cannot grant permission, supply keystrokes
-or type its own text. It can request the exact user-provided literal for
-one empty, writable Edit field. ORI checks the value and stops after filling.
-Use the focused app manually to send, save, purchase or delete.
+For a local setup, install Ollama and an appropriate model, then choose **Use local Ollama** or the **Voice** tab and restart ORI. The default is `llama3.2`. Choose the extracted directory of a Vosk speech model for microphone input. Windows voices and the speech rate control local playback. Select a matching recognition language. The local runtime supports typed input without Vosk. Use `screen: describe this diagram` with a vision model to send one primary-display image to loopback Ollama.
 
-UIA actions include invoking a button or link, selecting a list or tab item,
-toggling a checkbox and scrolling a supported region. Unsupported or unnamed
-controls, custom games, inaccessible windows, window switches and ambiguous
-targets may stop a task. Observed label changes are evidence of a screen
-change only. They do not prove a server accepted a transaction. Stopping
-prevents subsequent dispatches. It cannot undo an action already dispatched.
+Try `time`, `open calculator`, `volume 30`, `brightness 50`, `plan: Revise notes`, `plan`, `done: Revise notes`, `note: Seminar on Tuesday`, `find: Seminar` or `routine: study`. Hardware support varies. Define routines like `study = time, plan, calendar` in **Personal**. Offline mode skips online summary sources.
 
-## Integration and outstanding work
+Voice enrollment downloads a checksum-verified speaker model and prompts for three recordings. Only the voiceprint persists. Use **Remove my voiceprint** to clear it. Speaker filtering can delay, miss or misidentify speech. Never rely on it for authentication. Noise reduction and speaker filtering are optional.
 
-| Area | Implementation |
-| --- | --- |
-| ORI voice and typed commands | The action registry discovers `desktop_pilot`. The local text runtime uses an explicit prefix. |
-| OpenUltron Pilot | Adapted the bounded observation and action cycle and cached Windows UIA walk. Replaced streamed free-form commands with one checked JSON decision. |
-| Ownership and approval | A non-activating Qt panel shows the app, proposed action and Stop. ORI's access indicators remain visible. |
-| Build | The dependency is Windows-only. PyInstaller collects UI Automation and verifies that Pilot files and upstream notices exist. |
-| Separate future projects | Android accessibility control, voice enrolment, camera gestures, cursor animation, visual targeting of unnamed icons, Gmail and Calendar are outside this desktop integration. |
+## Camera and integrations
 
-OpenUltron archive revision `aefdaaf2f5d50901437277d3d75df0621ef87ed4` is
-credited in the third-party register. Original notices are bundled under
-`core/licenses`. No upstream application data or credentials are needed.
+- In **Camera**, download the optional gesture model and enable open-palm detection. Open the preview and hold an open palm for about a second to interrupt. Close the preview before using object finder. That button sends one photo to Gemini and shows the estimated object location.
+- In **Personal**, connect your own Google desktop OAuth client with the Gmail and Calendar APIs enabled. The read-only flow requests up to five unread senders and subjects and up to ten primary calendar entries in the next day. Email drafts are local previews. A requested summary may go to the conversation model. Daily brief runs on the first start each day when enabled.
+- In **Devices**, the optional Telegram bot responds only to the configured private chat. Use `/plan` or `/ask` with local Ollama running. Opt-in voice notes need Vosk and Windows speech. The limit is 45 seconds and 2 MB. Telegram receives replies. Incoming messages never launch desktop tools.
+- Phone sync requires enabling the PC setting, a paired HTTPS Android companion and manual **Sync with PC**. The desktop keeps up to 500 recent shared entries and returns the newest 100. The journal and tasks are local SQLite data. Shared copies persist on each device until cleared there. Avoid sensitive inputs. Read the [Android guide](../android-companion/README.md).
+- Installed profiles live in `%LOCALAPPDATA%\ORI`. Optional integration preferences and shared records are under `assistant`. Windows DPAPI protects the Google credentials and bot token. Store the Gemini key only via ORI's settings. Revoke Google access in the provider account if needed.
 
-## Build and validation
+## Developer verification
 
-The checkout identifies itself as 3.6.4. The published 3.6.7 build used
-`ORI365_SAFE.zip` plus `scripts/apply_quality_fixes.py`. A separate staging
-command reproduces those fixes and adds this Pilot integration without
-changing the original archive or invoking the publishing workflow.
-
-From the checkout with Python 3.12, use a **new** directory for staging.
+Build from the checked-out version. The historical archive is excluded from QA staging. Use Python 3.12 on Windows and a clean working tree.
 
 ```powershell
-python scripts/prepare_pilot_build.py ..\ORI-Pilot-QA
-Set-Location ..\ORI-Pilot-QA\ORI-3.6.5-Source-Publishing-SAFE
 python -m pip install -r requirements.txt pytest ruff pyinstaller
 python scripts/compile_sources.py
 python -m pytest -q
-python -m ruff check --select F821,F822,F823,F811 main.py ui.py core actions memory dashboard tests
-.\scripts\build_release.ps1
+python -m ruff check --select F main.py ui.py core actions memory dashboard tests
+./scripts/build_release.ps1
 ```
 
-The QA executable is `dist\ORI\ORI.exe`. It keeps the 3.6.7 base version.
-Do not distribute it under the existing release tag. The old uploaded-ZIP
-publishing workflow does not invoke this staging command. Select a new
-version and the validated source before publishing a future installer.
-
-Before release, check real Windows Calculator, a supported desktop tab,
-a cancelled approval, a switched window, a protected input, voice
-interruption and Gemini quota failure. Repeat with the packaged executable.
-The Windows-only UIA test targets a disposable Qt fixture and never uses
-the user's active app. Mock tests do not establish hardware compatibility.
+To export tracked sources, run `python scripts/prepare_pilot_build.py ..\ORI-QA` with a new destination outside the checkout. The native Windows test exercises a disposable Qt fixture. Before a stable release test real hardware, different display scales, app switching, microphone, camera, account consent, trusted LAN pairing, offline speech and touch interactions. The debug APK and test installer are evaluation builds.

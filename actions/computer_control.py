@@ -15,6 +15,7 @@ import time
 import random
 import threading
 from pathlib import Path
+from core.app_paths import get_config_dir
 
 try:
     import regex as _unicode_regex
@@ -71,7 +72,7 @@ def _base_dir() -> Path:
 
 
 _BASE         = _base_dir()
-_CONFIG_PATH  = _BASE / "config" / "api_keys.json"
+_CONFIG_PATH  = get_config_dir() / "api_keys.json"
 _MEMORY_PATH  = _BASE / "memory" / "long_term.json"
 
 def _load_config() -> dict:

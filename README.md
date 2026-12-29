@@ -4,10 +4,10 @@ ORI is a Windows-first, voice-first desktop assistant built around Google Gemini
 
 ## Windows installation
 
-1. Download the versioned `ORI-Setup-x.y.z.exe` from the official GitHub Release.
+1. For this test branch, extract **ORI-Setup-Windows-x64** from the latest successful ORI CI run. The installer is `ORI-Setup-3.7.0.exe`. For stable builds use GitHub Releases.
 2. Run Setup. It installs ORI into your Windows user profile and offers an optional Desktop shortcut. No Python, Java or Node.js installation is required.
 3. Launch ORI from the Start Menu or Desktop shortcut.
-4. On first launch, choose Continue as Guest, set optional profile preferences and enter your AI connection key.
+4. On first launch, choose Continue as Guest, set optional profile preferences and enter your AI connection key or select **Use local Ollama**.
 
 The installer bundles the Python runtime and the application packages collected for the Windows build. Windows itself still provides hardware drivers and OS components. Optional browser binaries and local speech/model add-ons may remain feature-specific requirements.
 
@@ -15,9 +15,9 @@ Get your AI connection key from the provider's official setup page. ORI stores i
 
 ## Desktop Pilot preview
 
-Focus Windows Calculator in Standard mode and say **“ORI, Pilot mode, calculate 12 plus 30.”** Review the task in the Pilot panel. The local Calculator path reads the display to check the result. For other apps, Pilot asks before sharing visible labels with Gemini and before each supported action. **Stop** or **Esc** ends the run. In local text mode try `pilot: 12 + 30`.
+Focus Windows Calculator in Standard mode and say **“ORI, Pilot mode, calculate 12 plus 30.”** Review the task in the Pilot panel. The local Calculator path reads the display to check the result. For other apps, Pilot asks before sharing visible labels. The default approval includes scrolling and named tab selection. Other supported actions show their own previews. **Stop** or **Esc** ends the run. In local text mode try `pilot: 12 + 30`.
 
-See [Desktop Pilot setup, privacy and Windows QA](docs/DESKTOP_PILOT.md) for supported controls and the separate 3.6.7 staging command.
+See [Desktop Pilot setup, privacy and Windows QA](docs/DESKTOP_PILOT.md) for setup and tests. Open **Settings → Profile → Assistant Settings** for voice enrollment, noise reduction, local models, routines, read-only Google access, Telegram, the camera and paired phone sync.
 
 ## Current integrated capabilities
 

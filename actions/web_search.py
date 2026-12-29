@@ -4,6 +4,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from core.app_paths import get_config_dir
 
 # ── Gemini grounding quota circuit breaker ────────────────────────────────────
 # The google_search grounding tool has its own small quota, separate from plain
@@ -70,7 +71,7 @@ def _get_base_dir() -> Path:
 
 
 BASE_DIR        = _get_base_dir()
-API_CONFIG_PATH = BASE_DIR / "config" / "api_keys.json"
+API_CONFIG_PATH = get_config_dir() / "api_keys.json"
 
 
 def _get_api_key() -> str:
