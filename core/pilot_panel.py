@@ -1,8 +1,32 @@
 """A non-activating ORI status panel. Qt widgets live on the GUI thread only."""
 
-from PyQt6.QtCore import Qt, pyqtSignal, pyqtSlot
-from PyQt6.QtGui import QTextLayout, QTextOption
+import sys
+
+from PyQt6.QtCore import QTimer, Qt, pyqtSignal, pyqtSlot
+from PyQt6.QtGui import QCursor, QTextLayout, QTextOption
 from PyQt6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
+
+
+def _target_screen(run):
+    handle = getattr(getattr(run, "desktop", None), "handle", None)
+    if sys.platform == "win32" and handle:
+        import ctypes
+        from ctypes import wintypes as w
+
+        class Info(ctypes.Structure):
+            _fields_ = [("size", w.DWORD), ("monitor", w.RECT), ("work", w.RECT),
+                        ("flags", w.DWORD), ("device", w.WCHAR * 32)]
+
+        api = ctypes.windll.user32
+        api.MonitorFromWindow.restype = w.HANDLE
+        monitor = api.MonitorFromWindow(w.HWND(handle), 2)
+        info = Info()
+        info.size = ctypes.sizeof(info)
+        if monitor and api.GetMonitorInfoW(w.HANDLE(monitor), ctypes.byref(info)):
+            for screen in QApplication.screens():
+                if screen.name().casefold() == info.device.casefold():
+                    return screen
+    return QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
 
 
 class PilotPanel(QFrame):
@@ -21,12 +45,12 @@ class PilotPanel(QFrame):
             QLabel { color: #eff8f5; font: 10pt 'Segoe UI'; }
             #title { color: #74e4b8; font-weight: 600; letter-spacing: 2px; }
             QPushButton { background: #263b35; color: #edf7f4; border-radius: 6px;
-                          font: 600 10pt 'Segoe UI'; padding: 8px 15px; }
+                          font: 600 10pt 'Segoe UI'; padding: 8px 8px; }
             QPushButton:hover { background: #375c4e; }
             #stop { color: #ffb9af; background: #402827; }
             #stop:hover { background: #643530; }
         """)
-        self.setFixedWidth(380)
+        self.setFixedWidth(420)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 16, 18, 16)
         layout.setSpacing(12)
@@ -34,20 +58,33 @@ class PilotPanel(QFrame):
         title.setObjectName("title")
         layout.addWidget(title)
         self.message = QLabel()
-        self.message.setFixedWidth(342)
+        self.message.setFixedWidth(382)
         self.message.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.message)
+        self.history = QLabel()
+        self.history.setWordWrap(True)
+        self.history.setFixedWidth(382)
+        self.history.setTextFormat(Qt.TextFormat.PlainText)
+        self.history.setStyleSheet("color: #9fbeb1; font-size: 9pt")
+        layout.addWidget(self.history)
         buttons = QHBoxLayout()
-        self.allow = QPushButton("Allow once")
+        self.allow = QPushButton("Allow  ·  Ctrl+Alt+Y")
+        self.allow.setAccessibleName("Allow once, Control Alt Y")
+        self.hold = QPushButton("Pause")
         self.stop = QPushButton("Stop  ·  Esc")
         self.stop.setObjectName("stop")
-        for button in (self.allow, self.stop):
+        for button in (self.allow, self.hold, self.stop):
             button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             buttons.addWidget(button)
         layout.addLayout(buttons)
         self.run = self.approval = None
         self.allow.clicked.connect(self._allow)
         self.stop.clicked.connect(self._stop)
+        self.hold.clicked.connect(self._pause)
+        self.poll = QTimer(self)
+        self.poll.setInterval(50)
+        self.poll.timeout.connect(self._tick)
+        self.held = False
         self._change.connect(self._render)
         self._finish.connect(self._hide)
         QApplication.instance().aboutToQuit.connect(self._stop)
@@ -82,17 +119,52 @@ class PilotPanel(QFrame):
         self.run, self.approval = run, approval
         self.message.setText(self._wrap(text))
         self.allow.setVisible(approval is not None)
+        self.hold.setVisible(hasattr(run, "paused"))
+        self.held = self._keys()
+        history = getattr(run, "timeline", ())
+        self.history.setText("\n".join(history))
+        self.history.setVisible(bool(history))
+        self._refresh()
         self.adjustSize()
-        screen = QApplication.primaryScreen().availableGeometry()
-        if self.height() > screen.height() - 40:
+        screen = _target_screen(run).availableGeometry()
+        if self.height() > screen.height() - 40 or self.width() > screen.width() - 32:
             # Never approve a partially hidden preview.
             self._stop()
             return
         self.move(screen.right() - self.width() - 16, screen.top() + 20)
         self.show()
+        self.poll.start()
+
+    @staticmethod
+    def _keys():
+        if sys.platform == "win32":
+            import ctypes
+            return all(ctypes.windll.user32.GetAsyncKeyState(k) & 0x8000 for k in (17, 18, 89))
+        return False
+
+    def _tick(self):
+        pressed = self._keys()
+        if pressed and not self.held and self.allow.isEnabled() and self.isVisible():
+            self._allow()
+        self.held = pressed
+
+    def _refresh(self):
+        paused = getattr(self.run, "paused", None)
+        active = paused is None or not paused.is_set()
+        self.hold.setText("Pause" if active else "Resume")
+        self.allow.setEnabled(active)
+
+    def _pause(self):
+        if self.run and hasattr(self.run, "paused"):
+            event = self.run.paused
+            if event.is_set():
+                event.clear()
+            else:
+                event.set()
+            self._refresh()
 
     def _allow(self):
-        if self.approval is not None and self.run and not self.run.stopped.is_set():
+        if self.approval is not None and self.run and self.allow.isEnabled() and not self.run.stopped.is_set():
             approval, self.approval = self.approval, None
             self.allow.hide()
             approval.set()
@@ -109,6 +181,8 @@ class PilotPanel(QFrame):
     @pyqtSlot(object)
     def _hide(self, run):
         if self.run is run:
+            self.poll.stop()
+            self.history.clear()
             self.hide()
             self.run = self.approval = None
             self.message.clear()

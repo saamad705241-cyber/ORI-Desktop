@@ -59,3 +59,10 @@ desktop.ini
 logs/
 downloads/
 screenshots/
+
+# Opt-in local integrations, speech models and paired notes
+/assistant/
+**/*.onnx
+**/*.litertlm
+android-companion/.gradle/
+android-companion/local.properties

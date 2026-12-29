@@ -13,7 +13,7 @@ def test_pilot_can_stage_the_current_source_for_qa(tmp_path):
         main = (source / "main.py").read_text(encoding="utf-8")
         ast.parse(main)
         assert 'ui.pilot_panel = PilotPanel()' in main and 'mixed_pilot' in main
-        assert 'safe_args = "[private]" if name == "desktop_pilot"' in main
+        assert 'safe_args = "[private]" if name in {"desktop_pilot", "personal_assistant"}' in main
         assert 'uiautomation==' in (source / "requirements.txt").read_text(encoding="utf-8")
         assert '--collect-all uiautomation' in (source / "scripts/build_release.ps1").read_text(encoding="utf-8")
         assert not (staged / "config/api_keys.json").exists()

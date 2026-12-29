@@ -14,7 +14,7 @@ from PyQt6.QtCore import Qt
 from core.pilot_panel import PilotPanel
 app = QApplication([])
 panel = PilotPanel()
-run = SimpleNamespace(stopped=threading.Event())
+run = SimpleNamespace(stopped=threading.Event(), paused=threading.Event(), timeline=("1. click",))
 first = threading.Event()
 second = threading.Event()
 def render():
@@ -33,6 +33,12 @@ assert len(wrapped.splitlines()) > 1
 assert all(panel.message.fontMetrics().horizontalAdvance(line) <= panel.message.width()
            for line in wrapped.splitlines())
 assert not first.is_set()
+panel.hold.click()
+assert run.paused.is_set() and not panel.allow.isEnabled()
+panel.allow.click()
+assert not first.is_set()
+panel.hold.click()
+assert not run.paused.is_set() and panel.allow.isEnabled()
 panel.allow.click()
 assert first.is_set() and not panel.allow.isVisible()
 panel.update_run(run, 'Confirm next step', second)

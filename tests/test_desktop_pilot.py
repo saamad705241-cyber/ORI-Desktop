@@ -263,3 +263,63 @@ def test_local_typed_prefix_stays_out_of_history_and_cloud(monkeypatch):
     launch.assert_called_once_with({"goal": "12 + 30"}, ui, local=True)
     assert not runtime._history
     ui.show_content.assert_called_once_with("ORI · DESKTOP PILOT", "Stopped")
+
+
+def test_guided_tabs_keep_initial_consent_and_history():
+    run = session("click", "done")
+    run.prefs = {"guided": True}
+    run.desktop.items = [Item("TabItem", "Notes")]
+    run.desktop.apply = lambda *args: setattr(run.desktop, "items", [Item("Text", "Reading")])
+    assert "Reading" in run.execute("open notes")
+    assert len(run.panel.requests) == 1 and "Notes" in run.timeline[-1]
+
+
+def test_switch_requires_new_consent_before_reading():
+    run = session(panel=Panel(deny=3), planner=lambda _: '{"action":"switch","id":2}')
+    run.prefs = {"windows": True}
+    run.desktop.windows = lambda: [Item("Window", "Documents", "1:3")]
+    run.desktop.switch = MagicMock()
+    run.execute("switch to documents")
+    run.desktop.switch.assert_called_once()
+    assert len(run.panel.requests) == 3 and run.desktop.reads == 2
+
+
+def test_visual_requires_consent_before_capture():
+    run = session("click", panel=Panel(deny=2))
+    run.desktop.items = [Item("Icon", "Icon 1")]
+    run.desktop.capture = MagicMock()
+    run.execute("identify this icon")
+    run.desktop.capture.assert_not_called()
+
+
+@pytest.mark.parametrize("destination", [1, 2, 3, False])
+def test_drag_requires_two_fresh_approved_list_items(destination):
+    run = session(planner=lambda _: json.dumps({"action": "drag", "id": 1, "to": destination}))
+    run.desktop.items = [Item("ListItem", "Page one"), Item("TreeItem", "Chapter one")]
+    run.desktop.drag = MagicMock()
+    run.execute("move page")
+    assert run.desktop.drag.call_count == int(destination == 2)
+    if destination == 2:
+        assert "Chapter one" in run.panel.requests[-1]
+
+
+def test_recovery_requires_same_native_identity_and_confirmation():
+    run = session()
+    item = Item("Button", "Next", "forward", (0, 0, 30, 30))
+    run.desktop.items = [Item("Button", "Next", "forward", (10, 10, 40, 40))]
+    run.perform("click", item)
+    assert "moved" in run.panel.requests[-1] and run.recoveries == 1
+
+
+def test_quota_uses_next_model_without_replaying_action(monkeypatch):
+    from core import gemini
+    client = MagicMock()
+    client.models.generate_content.side_effect = [RuntimeError("429"), SimpleNamespace(text="ok")]
+    monkeypatch.setattr(tool, "_settings", lambda: {"gemini_api_key": "example"})
+    monkeypatch.setattr(gemini, "client", lambda **kw: MagicMock(__enter__=lambda _: client))
+    monkeypatch.setattr(gemini, "_cooling", lambda m: False)
+    cool = MagicMock()
+    monkeypatch.setattr(gemini, "_cool", cool)
+    assert tool._gemini("test") == "ok"
+    cool.assert_called_once()
+    assert client.models.generate_content.call_count == 2

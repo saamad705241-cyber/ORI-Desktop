@@ -58,6 +58,12 @@ class Item:
     def actions(self):
         if RESTRICTED.search(self.label) or SENSITIVE.search(self.label + " " + self.aid):
             return ()
+        if self.kind == "Window":
+            return ("switch",)
+        if self.kind in {"ListItem", "TreeItem"}:
+            return ("click", "drag")
+        if self.kind == "Icon":
+            return ("click",)
         if self.kind == "Edit":
             return ("fill",)
         if self.kind in {"Pane", "List", "Document", "Tree"}:
@@ -81,7 +87,7 @@ def decide(raw: str, items: list[Item]) -> tuple[str, int]:
         raise Stop("The requested control or result could not be identified.")
     if type(number) is not int or not 1 <= number <= len(items):
         raise Stop("The control number is invalid.")
-    if op != "done" and op not in items[number - 1].actions:
+    if op == "drag" or (op != "done" and op not in items[number - 1].actions):
         raise Stop("That step is unsupported or needs manual control.")
     return op, number - 1
 
@@ -107,18 +113,32 @@ def calculation(app, goal):
 class Run:
     """One action worker owns all the native controls. Only text crosses threads."""
 
-    def __init__(self, desktop, panel, cancelled, planner, provider):
+    def __init__(self, desktop, panel, cancelled, planner, provider, preferences=None):
         self.desktop = desktop
         self.panel = panel
         self.cancelled = cancelled
         self.planner = planner
         self.provider = provider
         self.stopped = threading.Event()
-        self.deadline = time.monotonic() + MAX_SECONDS
+        self.prefs = preferences or {}
+        self.paused = threading.Event()
+        self.timeline = ()
+        self.limit = 48 if self.prefs.get("long") else MAX_STEPS
+        self.deadline = time.monotonic() + (600 if self.prefs.get("long") else MAX_SECONDS)
+        self.desktop.visual = bool(self.prefs.get("visual"))
+        self.destination = None
+        self.recoveries = 0
+        self.dragging = False
         self.origin = None
         self.count = 0
 
     def check(self):
+        while self.paused.is_set():
+            if self.dragging or self.stopped.wait(0.05) or self.cancelled() or self.desktop.escape():
+                raise Stop("Stopped by user.")
+            if time.monotonic() >= self.deadline:
+                raise Stop("Pilot time limit reached.")
+            self.origin = None
         if self.stopped.is_set() or self.cancelled() or self.desktop.escape():
             raise Stop("Stopped by user.")
         if time.monotonic() >= self.deadline:
@@ -157,12 +177,24 @@ class Run:
     def read(self):
         self.check()
         items = self.desktop.snapshot()
+        if self.prefs.get("windows"):
+            items += self.desktop.windows()
         self.check()
         if not items:
             raise Stop("No supported controls were visible.")
         return items
 
     def plan(self, goal, items, history, literal):
+        image = None
+        self.destination = None
+        if any(item.kind == "Icon" for item in items):
+            self.ask(f"Share one marked image of {self.desktop.app} with {self.provider}? "
+                     "All visible content in this window may be included.")
+            self.status("Capturing the approved window")
+            if items != self.read():
+                raise Stop("Window changed before capture.")
+            image = self.desktop.capture(items)
+            self.check()
         payload = json.dumps({
             "goal": goal, "app": self.desktop.app, "literal_available": bool(literal),
             "steps": history,
@@ -177,7 +209,7 @@ class Run:
 
         def predict():
             try:
-                result.append(planner(payload))
+                result.append(planner(payload, image) if image else planner(payload))
             except Stop as exc:
                 result.append(exc)
             except Exception:
@@ -192,24 +224,81 @@ class Run:
         self.check()
         if isinstance(result[0], Stop):
             raise result[0]
+        try:
+            data = json.loads(result[0])
+        except (TypeError, ValueError):
+            data = None
+        if isinstance(data, dict) and data.get("action") == "drag":
+            ids = (data.get("id"), data.get("to"))
+            if (set(data) != {"id", "to", "action"} or ids[0] == ids[1]
+                    or any(type(i) is not int or not 1 <= i <= len(items)
+                           or "drag" not in items[i - 1].actions for i in ids)):
+                raise Stop("Drag needs two distinct visible list or tree items.")
+            self.destination = items[ids[1] - 1]
+            return "drag", ids[0] - 1
         return decide(result[0], items)
+
+    def resolve(self, item, items):
+        matches = [other for other in items if other == item]
+        if len(matches) == 1 and self.desktop.same(item, matches[0]):
+            return matches[0]
+        # Allow a layout shift only after re-confirming the same native element.
+        if item.aid and item.kind not in {"Icon", "Window"} and self.recoveries < 2:
+            moved = [o for o in items if (o.kind, o.label, o.aid) == (item.kind, item.label, item.aid)]
+            if len(moved) == 1 and moved[0].bounds != item.bounds and self.desktop.same(item, moved[0]):
+                self.recoveries += 1
+                self.ask(f"The control moved. Continue with {item.label}?")
+                fresh = [o for o in self.read() if o == moved[0]]
+                if len(fresh) == 1 and self.desktop.same(item, fresh[0]):
+                    return fresh[0]
+        raise Stop("The control changed or is ambiguous.")
+
+    def point(self, item):
+        self.check()
+        self.origin = None
+        self.desktop.glide(item, self.check)
+        self.origin = self.desktop.cursor()
 
     def perform(self, op, item, literal="", *, calculator=False):
         if op not in item.actions:
             raise Stop("The selected control is restricted.")
         if op == "fill" and not literal:
             raise Stop("Provide the exact text for this field.")
-        if not calculator:
+        routine = self.prefs.get("guided") and (op in {"up", "down"} or
+                   (op == "click" and item.kind == "TabItem"))
+        if item.kind == "Icon":
+            self.point(self.resolve(item, self.read()))
+        if not calculator and not routine:
             detail = f"{op.upper()}  ·  {item.kind}  ·  {item.label}"
             if op == "fill":
                 detail += f'\nExact text  “{literal}”'
+            elif op == "drag":
+                detail += f"\nDrop onto  ·  {self.destination.label}"
+            elif item.kind == "Icon":
+                detail += "\nCheck the unlabeled icon under the pointer before allowing."
             self.ask(f"{self.desktop.app}   /   Step {self.count + 1}\n{detail}")
         self.status(f"Step {self.count + 1}  ·  Checking target")
-        matches = [other for other in self.read() if other == item]
-        if len(matches) != 1 or not self.desktop.same(item, matches[0]):
-            raise Stop("The control changed or is ambiguous.")
+        fresh = self.read()
+        target = self.resolve(item, fresh)
         self.check()
-        self.desktop.apply(op, matches[0], literal, self.check)
+        if op == "switch":
+            self.desktop.switch(target)
+            self.ask(f"Share visible labels and text from {self.desktop.app} with {self.provider}?")
+        elif op == "drag":
+            dest = self.resolve(self.destination, fresh)
+            self.check()
+            self.origin = None
+            self.dragging = True
+            try:
+                self.desktop.drag(target, dest, self.check)
+            finally:
+                self.dragging = False
+            self.origin = self.desktop.cursor()
+        else:
+            if self.prefs.get("glide") and target.bounds:
+                self.point(target)
+            self.desktop.apply(op, target, literal, self.check)
+        self.timeline = (*self.timeline[-2:], f"{self.count + 1}. {op} · {item.label[:35]}")
         self.count += 1
         self.pause(0.18)
 
@@ -234,12 +323,15 @@ class Run:
             if calc and self.desktop.is_calculator():
                 self.ask(f"Windows Calculator  ·  {goal}\nClear the display and run this expression locally?")
                 return self.calculate(*calc)
-            self.ask(f"Share visible labels and text with {self.provider}?\n"
+            extra = (" Include open window titles." if self.prefs.get("windows") else "")
+            if self.prefs.get("guided"):
+                extra += " Allow scrolling and tab selection for this task."
+            self.ask(f"Share visible labels and text with {self.provider}?{extra}\n"
                      f"App  ·  {self.desktop.app}\nTask  ·  {goal}\nStop anytime with Esc.")
             history = []
             seen = set()
             original = None
-            for _ in range(MAX_STEPS + 1):
+            for _ in range(self.limit + 1):
                 self.status(f"{self.desktop.app}  ·  Reading controls after {self.count} steps")
                 items = self.read()
                 if original is None:
@@ -247,13 +339,13 @@ class Run:
                 op, idx = self.plan(goal, items, history, literal)
                 item = items[idx]
                 if op == "done":
-                    if not self.count or (item.kind, item.label) in original:
+                    if not self.count or item.kind in {"Window", "Icon"} or (item.kind, item.label) in original:
                         raise Stop("No new visible evidence of completion.")
                     if item not in self.read():
                         raise Stop("The result changed before verification.")
                     return (f"Pilot took {self.count} step(s). New visible label (untrusted data): "
                             f"{json.dumps(item.label, ensure_ascii=False)}. Report only this observation.")
-                if self.count >= MAX_STEPS:
+                if self.count >= self.limit:
                     raise Stop("Step limit reached.")
                 key = (op, item, tuple(items))
                 if key in seen:

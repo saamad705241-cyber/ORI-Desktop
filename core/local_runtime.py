@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import json
 import threading
-from pathlib import Path
+from core.app_paths import get_config_dir
+from core import companion
 from typing import Any
 
 from core.local_tts import speak_local
@@ -31,7 +32,7 @@ to live web search, microphone input, or desktop-control tools. You can speak
 replies aloud through the installed system speech voice. Keep answers concise
 unless the user asks for detail."""
 _MAX_HISTORY_MESSAGES = 16
-_CONFIG_PATH = Path(__file__).resolve().parent.parent / "config" / "api_keys.json"
+_CONFIG_PATH = get_config_dir() / "api_keys.json"
 
 
 def _load_runtime_config() -> dict[str, Any]:
@@ -51,6 +52,10 @@ class LocalAssistantRuntime:
         self._lock = threading.Lock()
         self._busy = False
         self._config = _load_runtime_config()
+        self._config["tts_engine"] = "system"
+        for field in ("sapi_voice", "tts_rate"):
+            if field in companion.settings():
+                self._config[field] = companion.settings()[field]
         # Spoken replies default on in local mode. A user can opt out by adding
         # "tts_enabled": false to config/api_keys.json.
         self._speech_enabled = bool(self._config.get("tts_enabled", True))
@@ -61,6 +66,10 @@ class LocalAssistantRuntime:
 
     def start(self) -> None:
         """Announce the active mode without making a model/network call."""
+        if companion.settings().get("vosk_dir"):
+            from core.voice_input import offline_listen
+            threading.Thread(target=offline_listen, args=(self, self.ui.assistant_stop),
+                             daemon=True, name="ori-local-mic").start()
         provider = get_llm_provider()
         _url, model = get_llm_settings()
         self.ui.set_state("LISTENING")
@@ -101,6 +110,10 @@ class LocalAssistantRuntime:
                     self.ui.set_access_indicator("mouse", False)
                 self.ui.show_content("ORI · DESKTOP PILOT", result)
                 return
+            result = companion.local_command(text)
+            if result is not None:
+                self.ui.show_content("ORI · PERSONAL", result)
+                return
             self._ensure_backend()
             messages = [{"role": "system", "content": _SYSTEM_PROMPT}]
             messages.extend(self._history[-_MAX_HISTORY_MESSAGES:])
@@ -123,6 +136,8 @@ class LocalAssistantRuntime:
             if not final_text:
                 raise RuntimeError("The configured model returned an empty response. Try a different model.")
 
+            companion.log_turn("user", text)
+            companion.log_turn("assistant", final_text)
             self._history.extend([
                 {"role": "user", "content": text},
                 {"role": "assistant", "content": final_text},

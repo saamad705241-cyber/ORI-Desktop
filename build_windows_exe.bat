@@ -63,6 +63,10 @@ REM to the executable directory. Never bundle config/api_keys.json or user memor
   --collect-all pyperclip ^
   --collect-all pycaw ^
   --collect-all comtypes ^
+  --collect-all onnxruntime ^
+  --collect-all vosk ^
+  --collect-all mediapipe ^
+  --collect-all uiautomation ^
   --collect-all mss ^
   --collect-all wmi ^
   --collect-all win32com ^

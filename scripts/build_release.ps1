@@ -49,6 +49,9 @@ python -m PyInstaller --noconfirm --clean --onedir --windowed `
   --collect-all pyperclip `
   --collect-all pycaw `
   --collect-all comtypes `
+  --collect-all onnxruntime `
+  --collect-all vosk `
+  --collect-all mediapipe `
   --collect-all uiautomation `
   --collect-all mss `
   --collect-all wmi `

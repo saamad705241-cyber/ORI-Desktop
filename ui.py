@@ -1668,6 +1668,9 @@ class SetupOverlay(QWidget):
         key_help.setStyleSheet(f"color: {C.PRI}; background: transparent; border: none; text-align: left;")
         key_help.clicked.connect(lambda: __import__("webbrowser").open("https://aistudio.google.com/app/apikey"))
         layout.addWidget(key_help)
+        local = self._button("USE LOCAL OLLAMA")
+        local.clicked.connect(self._start_local)
+        layout.addWidget(local)
         layout.addStretch(1)
 
         self._key_status = self._label("", 8, color=C.TEXT_DIM, align=Qt.AlignmentFlag.AlignLeft)
@@ -1682,6 +1685,11 @@ class SetupOverlay(QWidget):
         actions.addWidget(self._connect_btn)
         layout.addLayout(actions)
         return page
+
+    def _start_local(self):
+        from core.companion import save_settings
+        save_settings(offline=True)
+        self.done.emit("", {"Windows": "windows", "Darwin": "mac"}.get(_OS, "linux"), self._profile)
 
     def _continue_to_key(self, skip: bool = False):
         name = self._name_input.text().strip()
@@ -3663,12 +3671,27 @@ class MainWindow(QMainWindow):
                 cap = cv2.VideoCapture(0)
             if not cap.isOpened():
                 return
+            from core.companion import settings
+            palm = None
+            if settings().get("palm"):
+                try:
+                    from core.gesture import Palm
+                    palm = Palm()
+                except Exception:
+                    self._log_sig.emit("SYS: Gesture model unavailable. Camera preview is still available.")
             # warm-up frames
             for _ in range(5):
                 cap.read()
             while not self._cam_stop.wait(0.033) and cap.isOpened():
                 ret, frame = cap.read()
                 if ret and frame is not None:
+                    if palm and self.on_interrupt:
+                        try:
+                            if palm.update(frame):
+                                self.on_interrupt()
+                        except Exception:
+                            palm = None
+                            self._log_sig.emit("SYS: Open-palm detection stopped.")
                     _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 65])
                     self._cam_frame_sig.emit(buf.tobytes())
             cap.release()
@@ -5396,6 +5419,9 @@ class MainWindow(QMainWindow):
         self._save_identity_btn = save_identity
         save_identity.clicked.connect(self._save_identity_and_voice)
         profile_box.addWidget(save_identity, alignment=Qt.AlignmentFlag.AlignLeft)
+        self._advanced_btn = button("ASSISTANT SETTINGS")
+        self._advanced_btn.clicked.connect(self._open_assistant_settings)
+        profile_box.addWidget(self._advanced_btn)
         profile_box.addStretch(1)
 
         head = QLabel("GOOGLE AI STUDIO")
@@ -6754,6 +6780,15 @@ class MainWindow(QMainWindow):
         if self._overlay is not None:
             self._overlay.hide()
             self._overlay = None
+
+    def _open_assistant_settings(self):
+        from core.assistant_settings import AssistantSettings
+        panel = getattr(self, "_assistant_settings", None)
+        if panel is None:
+            panel = self._assistant_settings = AssistantSettings(self)
+        panel.show()
+        panel.raise_()
+        panel.activateWindow()
 
     def _save_identity_and_voice(self):
         from memory.config_manager import save_assistant_config, get_voice, save_voice
@@ -8777,14 +8812,13 @@ class MainWindow(QMainWindow):
 
     def _apply_local_mode(self) -> None:
         """Mark cloud-only controls inactive when the local text backend is used."""
-        self._sub_lbl.setText("LOCAL AI · SPOKEN REPLIES")
-        for name in ("_mute_btn", "_wake_btn", "_wake_sleep_btn", "_ptt_btn"):
+        self._sub_lbl.setText("LOCAL AI · OLLAMA")
+        for name in ("_wake_btn", "_wake_sleep_btn", "_ptt_btn"):
             button = getattr(self, name, None)
             if button is not None:
                 button.setEnabled(False)
                 button.setToolTip(
-                    "Microphone input, wake word, and push-to-talk are not connected "
-                    "in local mode yet. ORI will speak its text replies aloud."
+                    "Wake word and push-to-talk are unavailable in local mode."
                 )
 
     def _check_config(self) -> bool:
@@ -8794,8 +8828,9 @@ class MainWindow(QMainWindow):
             key = str(d.get("gemini_api_key") or "").strip()
             os_name = str(d.get("os_system") or "").strip()
             salutation = str(d.get("user_salutation") or "").strip()
+            from core.companion import settings
             return (
-                len(key) >= 16
+                (len(key) >= 16 or settings().get("offline"))
                 and bool(os_name)
                 and bool(d.get("onboarding_completed", False))
                 and salutation in {"Sir", "Ma'am"}
@@ -8821,11 +8856,14 @@ class MainWindow(QMainWindow):
         # Merge instead of replacing the entire config so customization,
         # local-model settings and plugin preferences survive reconfiguration.
         data = _read_full_config()
-        data["gemini_api_key"] = key.strip()
+        from core.companion import save_settings
+        save_settings(offline=not bool(key.strip()))
+        if key.strip():
+            data["gemini_api_key"] = key.strip()
         data["os_system"] = os_name
-        data["assistant_mode"] = "cloud"
+        data["assistant_mode"] = "cloud" if key.strip() else "local"
         data["assistant_name"] = "ORI"
-        data["gemini_key_verified"] = True
+        data["gemini_key_verified"] = bool(key.strip())
         if isinstance(profile, dict):
             for field in ("user_name", "user_salutation", "preferred_language", "conversation_style",
                           "guest_mode", "onboarding_completed"):

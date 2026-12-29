@@ -11,6 +11,7 @@ Install deps:  pip install fastapi "uvicorn[standard]" cryptography
 import asyncio
 import base64
 import hashlib
+import json
 import re
 import secrets
 import socket
@@ -945,6 +946,30 @@ class DashboardServer:
             self._token_keys[token] = item["session_key"]
             self._companion_access_tokens.add(token)
             return JSONResponse({"ok": True, "token": token, "upload_endpoint": "/api/phone-screen/frame"})
+
+        @app.post("/api/companion/sync")
+        async def sync_companion(req: Request):
+            from core.companion import exchange, settings
+            token = req.headers.get("authorization", "").removeprefix("Bearer ").strip()
+            if not _auth(req) or token not in self._companion_access_tokens:
+                return JSONResponse({"error": "Pair the companion first."}, status_code=401)
+            if not settings().get("sync") or req.url.scheme != "https":
+                return JSONResponse({"error": "Enable shared history and HTTPS."}, status_code=403)
+            try:
+                data = bytearray()
+                async for chunk in req.stream():
+                    if len(data) + len(chunk) > 420000:
+                        return JSONResponse({"error": "Batch too large."}, status_code=413)
+                    data.extend(chunk)
+                body = json.loads(data)
+                if not isinstance(body, dict):
+                    raise ValueError
+                if token not in self._companion_access_tokens or not settings().get("sync"):
+                    return JSONResponse({"error": "Access revoked."}, status_code=403)
+                rows = await asyncio.to_thread(exchange, body.get("entries"))
+                return JSONResponse({"ok": True, "entries": rows})
+            except (ValueError, TypeError):
+                return JSONResponse({"error": "Invalid batch."}, status_code=400)
 
         @app.post("/api/phone-screen/frame")
         async def phone_screen_frame(req: Request):

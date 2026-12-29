@@ -96,6 +96,7 @@ from core                      import undo as undo_stack
 from core                      import confirm as confirm_gate
 from core                      import audio_devices
 from core.action_loader        import discover_actions
+from core import companion
 from core.audio_spectrum        import pcm_spectrum as _pcm_spectrum
 from core.echo                 import EchoGuard
 from core.voice_activity      import VoiceActivityGate
@@ -482,6 +483,7 @@ def _keep_context_of(exc: BaseException) -> bool:
 class JarvisLive:
     def __init__(self, ui: JarvisUI):
         self.ui             = ui
+        self._voice_stream = None
         self._asst_name     = "ORI"   # updated each session from config
         self.session              = None
         self.audio_in_queue       = None
@@ -945,6 +947,7 @@ class JarvisLive:
         if self._wake_enabled and not self._awake:
             self.ui.write_log("SYS: I'm asleep — say 'Hey Jarvis' or tap WAKE NOW first.")
             return
+        companion.log_turn("user", text)
         asyncio.run_coroutine_threadsafe(
             self._send_client_content(
                 turns={"role": "user", "parts": [{"text": text}]},
@@ -1047,6 +1050,9 @@ class JarvisLive:
             except asyncio.QueueEmpty:
                 break
         for audio_chunk in buffered_audio:
+            if self._voice_stream is not None:
+                self._voice_stream.push(audio_chunk)
+                continue
             try:
                 self.out_queue.put_nowait({
                     "data": audio_chunk,
@@ -1465,7 +1471,7 @@ class JarvisLive:
         name = fc.name
         args = dict(fc.args or {})
 
-        safe_args = "[private]" if name == "desktop_pilot" else args
+        safe_args = "[private]" if name in {"desktop_pilot", "personal_assistant"} else args
         print(f"[ORI] 🔧 {name}  {safe_args}")
         lowered_name = str(name or "").lower()
         if any(token in lowered_name for token in ("search", "news", "weather", "flight", "research", "browse")):
@@ -1644,7 +1650,7 @@ class JarvisLive:
 
         if not _is_non_blocking:
             self.ui.set_state("THINKING")
-        preview = "[private]" if name == "desktop_pilot" else str(result)[:80]
+        preview = "[private]" if name in {"desktop_pilot", "personal_assistant"} else str(result)[:80]
         print(f"[ORI] 📤 {name} → {preview}")
 
         # A tool that declared itself NON_BLOCKING also says when its answer may
@@ -1705,6 +1711,23 @@ class JarvisLive:
     async def _listen_audio(self):
         print("[ORI] 🎤 Mic started")
         loop = asyncio.get_event_loop()
+        from core.voice_input import VoiceStream
+        if self._voice_stream is not None:
+            self._voice_stream.closed.set()
+        queue_owner = self.out_queue
+
+        def active():
+            return (self.out_queue is queue_owner and not self.ui.muted and not self._phone_active
+                    and (not self._wake_enabled or self._awake)
+                    and (not self._ptt_enabled or self._ptt_held))
+
+        def enqueue(block):
+            if active():
+                self._queue_live_mic_audio(block)
+
+        stream = self._voice_stream = VoiceStream(
+            lambda block: loop.call_soon_threadsafe(enqueue, block),
+            self.ui.write_log, active)
         last_input_status_log = [0.0]
         last_input_meter_update = [0.0]
 
@@ -1860,7 +1883,7 @@ class JarvisLive:
             
             if not self.ui.muted and not self._phone_active:
                 data = indata.tobytes()
-                loop.call_soon_threadsafe(self._queue_live_mic_audio, data)
+                stream.push(data)
 
         def _open_mic(dev):
             return sd.InputStream(
@@ -2046,6 +2069,7 @@ class JarvisLive:
                             if full_in:
                                 self._last_out_logged = ""   # new exchange
                                 self.ui.write_log(f"You: {full_in}")
+                                companion.log_turn("user", full_in)
                                 self._append_session_log(f"User: {full_in}")
                                 if self._dashboard:
                                     asyncio.create_task(self._dashboard.broadcast({
@@ -2065,6 +2089,7 @@ class JarvisLive:
                             if full_out:
                                 self._last_out_logged = full_out
                                 self.ui.write_log(f"{self._asst_name}: {full_out}")
+                                companion.log_turn("assistant", full_out)
                                 self._append_session_log(f"{self._asst_name}: {full_out}")
                                 if self._dashboard:
                                     asyncio.create_task(self._dashboard.broadcast({
@@ -2577,6 +2602,10 @@ class JarvisLive:
                 # No audio for 1 s → phone mic inactive, give PC mic back
                 self._phone_active = False
                 continue
+            if companion.settings().get("voice_filter"):
+                # Do not bypass the PC speaker filter with raw remote microphone chunks.
+                self._phone_active = False
+                continue
             self._phone_active = True   # phone is streaming — silence PC mic
             with self._speaking_lock:
                 speaking = self._is_speaking
@@ -2675,6 +2704,8 @@ class JarvisLive:
 
     def shutdown(self) -> None:
         """Release dedicated worker pools on normal application exit."""
+        if self._voice_stream:
+            self._voice_stream.closed.set()
         for executor in (self._tool_executor, self._audio_executor):
             try:
                 executor.shutdown(wait=False, cancel_futures=True)
@@ -3024,14 +3055,8 @@ def _ensure_first_run_config() -> None:
 
 
 def _selected_runtime_mode() -> str:
-    """Use Gemini Live for the supported ORI experience.
-
-    Older builds persisted ``assistant_mode=local``. That value must not silently
-    disable microphone input, tool calling, or desktop actions after an update.
-    Local LLM code remains in the source for optional development, but this release
-    selects the tool-enabled cloud runtime as its active path.
-    """
-    return "cloud"
+    # Only the new explicit switch enables local mode. Ignore legacy preview flags.
+    return "local" if companion.settings().get("offline") else "cloud"
 
 
 def _mark_update_startup_ready() -> None:
@@ -3082,8 +3107,23 @@ def main():
         from core.pilot_panel import PilotPanel
         ui.pilot_panel = PilotPanel()
 
+    ui.assistant_stop = threading.Event()
+    ui._app.aboutToQuit.connect(ui.assistant_stop.set)
+
+    def services():
+        if companion.settings().get("daily"):
+            today = datetime.now().date().isoformat()
+            if companion.settings().get("last_brief") != today:
+                try:
+                    ui.show_content("ORI · MORNING BRIEF", companion.summary("brief"))
+                    companion.save_settings(last_brief=today)
+                except Exception:
+                    ui.write_log("SYS: Morning brief unavailable.")
+        companion.telegram_worker(ui.assistant_stop, ui.write_log)
+
     def runner():
         ui.wait_for_api_key()
+        threading.Thread(target=services, daemon=True, name="ori-services").start()
         try:
             if _selected_runtime_mode() == "local":
                 from core.local_runtime import LocalAssistantRuntime
