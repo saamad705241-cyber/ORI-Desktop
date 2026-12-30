@@ -61,6 +61,37 @@ def is_action_cancelled() -> bool:
 def _action_cancelled() -> bool:
     return is_action_cancelled()
 
+
+def _ensure_windows_dpi_awareness() -> None:
+    """Best-effort per-monitor DPI awareness. Windows only; never raises.
+
+    Without this, Windows virtualizes display scaling for the process:
+    screenshots report *scaled* (logical) pixels while mouse injection uses
+    the same scaled space at some scales but not others (notably mixed-DPI
+    multi-monitor setups at 125%/150%), so a grounded point can land offset
+    from the element the model saw. Declaring per-monitor awareness up front
+    makes screenshot pixels and click coordinates the same physical space.
+
+    This must run before the first window is created to take effect; the
+    call below happens at import time, before main.py builds its UI. If the
+    OS rejects it (e.g. a window already exists), the failure is harmless.
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        try:
+            # PROCESS_PER_MONITOR_DPI_AWARE = 2 (shcore, Windows 8.1+)
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:
+            ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+_ensure_windows_dpi_awareness()
+
 def _base_dir() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).parent
@@ -535,50 +566,220 @@ def _focus_window(title: str) -> str:
 
     return f"focus_window: unknown OS '{os_name}'"
 
-def _screen_find(description: str) -> tuple[int, int] | None:
+# ── AI grounding (observe → ground) ─────────────────────────────────────────
+# Grounding uses NORMALIZED 0–1000 coordinates (the convention vision models
+# are trained on): 0,0 is the top-left corner of the image, 1000,1000 the
+# bottom-right. Because the reply is relative, the screenshot can be
+# downscaled/compressed for the model call without losing the mapping back to
+# physical screen pixels — the mapping is arithmetic, done locally, and every
+# value is bounds-checked before it is allowed anywhere near a click.
+_GROUNDING_MAX_SIDE       = 1280
+_GROUNDING_JPEG_QUALITY   = 82
+_CHANGE_THUMB_SIZE        = (160, 90)
+_CHANGE_PIXEL_THRESHOLD   = 12      # luma delta that counts as "this pixel changed"
+_CHANGE_VERIFIED_MIN      = 0.002   # fraction of thumbnail pixels that must change
+
+
+def _normalized_to_pixels(nx: float, ny: float, screen_w: int, screen_h: int) -> tuple[int, int]:
+    """Map normalized 0–1000 coordinates onto physical screen pixels, clamped."""
+    x = round((float(nx) / 1000.0) * max(0, screen_w - 1))
+    y = round((float(ny) / 1000.0) * max(0, screen_h - 1))
+    return (min(max(x, 0), max(0, screen_w - 1)),
+            min(max(y, 0), max(0, screen_h - 1)))
+
+
+def _parse_grounded_point(text, screen_w: int, screen_h: int) -> tuple[int, int] | None:
+    """Parse a grounding model's reply into a validated screen pixel, or None.
+
+    Primary protocol: normalized integers 0–1000. Back-compat: a reply with a
+    value above 1000 is treated as raw pixels and must still fall strictly
+    inside the screen. NOT_FOUND, unparseable text, negatives and any
+    out-of-bounds pair all return None — the caller treats None as "not
+    found" and never clicks. A wrong click is worse than no click.
+    """
+    if not text or screen_w <= 0 or screen_h <= 0:
+        return None
+    reply = str(text)
+    if "NOT_FOUND" in reply.upper():
+        return None
+    match = re.search(r"(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)", reply)
+    if not match:
+        return None
+    try:
+        fx, fy = float(match.group(1)), float(match.group(2))
+    except ValueError:
+        return None
+    if fx < 0 or fy < 0:
+        return None
+    if fx <= 1000 and fy <= 1000:
+        return _normalized_to_pixels(fx, fy, screen_w, screen_h)
+    x, y = int(round(fx)), int(round(fy))
+    if 0 <= x < screen_w and 0 <= y < screen_h:
+        return (x, y)
+    return None
+
+
+def _encode_grounding_image(image) -> tuple[bytes, str] | None:
+    """Downscale + JPEG a screenshot for the grounding call.
+
+    A full-screen PNG is several megabytes of upload for no grounding
+    benefit; the normalized protocol makes the resize lossless for our
+    purposes. Returns None (caller falls back to PNG) if PIL is unavailable.
+    """
+    if image is None:
+        return None
+    try:
+        import PIL.Image as _PILImage
+
+        img = image
+        w, h = img.size
+        if max(w, h) > _GROUNDING_MAX_SIDE:
+            scale = _GROUNDING_MAX_SIDE / max(w, h)
+            img = img.resize(
+                (max(1, round(w * scale)), max(1, round(h * scale))),
+                _PILImage.BILINEAR,
+            )
+        buf = io.BytesIO()
+        img.convert("RGB").save(buf, format="JPEG", quality=_GROUNDING_JPEG_QUALITY)
+        return buf.getvalue(), "image/jpeg"
+    except Exception as e:
+        print(f"[ComputerControl] ⚠️ Grounding image encode failed: {e}")
+        return None
+
+
+def _capture_pil_screenshot():
+    """Current screen as a PIL image, or None when capture is unavailable."""
+    try:
+        _require_pyautogui()
+        return pyautogui.screenshot()
+    except Exception as e:
+        print(f"[ComputerControl] ⚠️ Screenshot capture failed: {e}")
+        return None
+
+
+def _visual_change_ratio(before, after) -> float | None:
+    """Fraction of thumbnail pixels that changed noticeably between two images.
+
+    0.0 = identical, 1.0 = every pixel changed. None when either image is
+    missing/unusable. This is a cheap, honest signal — "the screen changed
+    after the click" — not proof the intended control activated.
+    """
+    if before is None or after is None:
+        return None
+    try:
+        a = before.convert("L").resize(_CHANGE_THUMB_SIZE).tobytes()
+        b = after.convert("L").resize(_CHANGE_THUMB_SIZE).tobytes()
+    except Exception:
+        return None
+    if not a or len(a) != len(b):
+        return None
+    changed = sum(1 for x, y in zip(a, b) if abs(x - y) > _CHANGE_PIXEL_THRESHOLD)
+    return changed / len(a)
+
+
+def _active_window_matches(title_fragment: str) -> bool | None:
+    """True/False: the active window title contains the fragment (Windows).
+
+    None means "cannot tell" (no fragment, non-Windows, pygetwindow missing)
+    — callers must not block on None, only on an explicit False.
+    """
+    fragment = str(title_fragment or "").strip()
+    if not fragment or _get_os() != "windows":
+        return None
+    try:
+        import pygetwindow as gw
+
+        active = gw.getActiveWindow()
+        title = getattr(active, "title", "") or ""
+        return fragment.casefold() in title.casefold()
+    except Exception:
+        return None
+
+
+def _focus_refusal(action: str, expected_window) -> str:
+    """Refusal sentence when an expected foreground window is verifiably absent.
+
+    Typing and clicking go to whatever window is focused. When the caller
+    names the window it expects, a verifiable mismatch means "stop" — text
+    (or a Ctrl+A clear) in the wrong window is how documents get destroyed.
+    """
+    expected = str(expected_window or "").strip()
+    if not expected:
+        return ""
+    if _active_window_matches(expected) is False:
+        return (
+            f"Refused '{action}': the expected window containing '{expected}' is not "
+            "the active window, so nothing was sent. Focus that window first, "
+            "then retry."
+        )
+    return ""
+
+
+def _screen_find_with_context(description: str):
+    """Ground a description to screen pixels; also return the pre-click frame.
+
+    Returns (coords_or_None, screenshot_image_or_None). The frame is what
+    screen_click diffs against after clicking — the observe half of the
+    ground → act → verify loop.
+    """
     api_key = _get_api_key()
     if not api_key:
         print("[ComputerControl] ⚠️ No API key for screen_find")
-        return None
+        return None, None
 
     try:
-        from google import genai
         from google.genai import types as gtypes
 
         _require_pyautogui()
         w, h  = pyautogui.size()
-        img   = pyautogui.screenshot()
-        buf   = io.BytesIO()
-        img.save(buf, format="PNG")
-        image_bytes = buf.getvalue()
+        shot  = pyautogui.screenshot()
+
+        encoded = _encode_grounding_image(shot)
+        if encoded is not None:
+            image_bytes, mime_type = encoded
+        else:
+            buf = io.BytesIO()
+            shot.save(buf, format="PNG")
+            image_bytes, mime_type = buf.getvalue(), "image/png"
 
         prompt = (
-            f"This is a screenshot of a {w}×{h} pixel screen. "
             f"Locate the UI element described as: '{description}'. "
-            f"Reply with ONLY the center coordinates as: x,y "
-            f"If the element is not visible, reply: NOT_FOUND"
+            "Reply with ONLY the center coordinates as: x,y — two integers, "
+            "each from 0 to 1000, relative to the whole image: 0,0 is the "
+            "top-left corner, 1000,1000 is the bottom-right corner. "
+            "If the element is not visible, reply: NOT_FOUND"
         )
 
         from core import gemini
+        _t0 = time.monotonic()
         response = gemini.call(
-            [gtypes.Part.from_bytes(data=image_bytes, mime_type="image/png"), prompt],
+            [gtypes.Part.from_bytes(data=image_bytes, mime_type=mime_type), prompt],
             tier=gemini.FAST, timeout_ms=20_000,
         )
+        print(
+            f"[ComputerControl] 🎯 screen_find '{description}' "
+            f"grounded in {(time.monotonic() - _t0) * 1000:.0f} ms"
+        )
         if response is None:
-            return None
+            return None, shot
 
-        text = (response.text or "").strip()
-        if "NOT_FOUND" in text.upper():
-            return None
-
-        match = re.search(r"(\d+)\s*,\s*(\d+)", text)
-        if match:
-            return int(match.group(1)), int(match.group(2))
+        coords = _parse_grounded_point(response.text or "", w, h)
+        if coords is None:
+            print(
+                f"[ComputerControl] ⚠️ screen_find reply rejected "
+                f"(not a valid in-bounds point): {(response.text or '')[:80]!r}"
+            )
+        return coords, shot
 
     except Exception as e:
         print(f"[ComputerControl] ⚠️ screen_find failed: {e}")
 
-    return None
+    return None, None
+
+
+def _screen_find(description: str) -> tuple[int, int] | None:
+    coords, _shot = _screen_find_with_context(description)
+    return coords
 
 def computer_control(
     parameters: dict,
@@ -624,7 +825,7 @@ def computer_control(
       clear_field   — select-all + delete
       focus_window  — bring window to foreground
       screen_find   — AI element finder (returns x,y)
-      screen_click  — AI element finder + click
+      screen_click  — AI element finder + click + post-click visual-change check
       random_data   — generate fake form data
       user_data     — pull real data from memory
     """
@@ -642,9 +843,15 @@ def computer_control(
     try:
 
         if action == "type":
+            refusal = _focus_refusal("type", params.get("expected_window"))
+            if refusal:
+                return refusal
             return _type(params.get("text", ""))
 
         if action == "smart_type":
+            refusal = _focus_refusal("smart_type", params.get("expected_window"))
+            if refusal:
+                return refusal
             return _smart_type(
                 params.get("text", ""),
                 clear_first=params.get("clear_first", True),
@@ -696,13 +903,38 @@ def computer_control(
             return f"{coords[0]},{coords[1]}" if coords else "NOT_FOUND"
 
         if action == "screen_click":
-            desc   = params.get("description", "")
-            coords = _screen_find(desc)
-            if coords:
-                time.sleep(0.2)
-                _click(x=coords[0], y=coords[1])
-                return f"Clicked '{desc}' at {coords}"
-            return f"Element not found on screen: '{desc}'"
+            desc = params.get("description", "")
+            refusal = _focus_refusal("screen_click", params.get("expected_window"))
+            if refusal:
+                return refusal
+            coords, before = _screen_find_with_context(desc)
+            if not coords:
+                return f"Element not found on screen: '{desc}'"
+            if _action_cancelled():
+                return (
+                    f"Grounding found '{desc}' at {coords}, but the action was "
+                    "cancelled before the click. Nothing was clicked."
+                )
+            time.sleep(0.2)
+            _click(x=coords[0], y=coords[1])
+            time.sleep(0.4)
+            ratio = _visual_change_ratio(before, _capture_pil_screenshot())
+            if ratio is None:
+                return (
+                    f"Clicked '{desc}' at {coords}. Visual verification was "
+                    "unavailable, so the result is unverified."
+                )
+            if ratio >= _CHANGE_VERIFIED_MIN:
+                return (
+                    f"Clicked '{desc}' at {coords}. Verified: the screen changed "
+                    f"after the click ({ratio:.1%} of pixels changed); whether the "
+                    "intended control activated is not confirmed."
+                )
+            return (
+                f"Clicked '{desc}' at {coords}, but no visual change was detected "
+                "afterwards; the click may have missed or the control opened "
+                "nothing visible. Treat this as unverified."
+            )
 
         if action == "wait":
             secs = float(params.get("seconds", 1.0))
@@ -744,7 +976,7 @@ def computer_control(
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────
 TOOL = {
     "name": "computer_control",
-    "description": "Direct computer control. For type/smart_type/paste, use only literal user-supplied or explicitly confirmed text; never guess or rewrite speech. These actions report keyboard input sent, not verified destination contents. Ask the user to repeat or confirm unclear dictated text before calling them. Window closing is graceful and post-close verified.",
+    "description": "Direct computer control. For type/smart_type/paste, use only literal user-supplied or explicitly confirmed text; never guess or rewrite speech. These actions report keyboard input sent, not verified destination contents. Ask the user to repeat or confirm unclear dictated text before calling them. Window closing is graceful and post-close verified. screen_click grounds the target with the vision model, clicks, then checks whether the screen visibly changed; it reports verified vs unverified honestly. Pass expected_window when the target window is known so input is refused if a different window is focused.",
     "parameters": {
         "type": "OBJECT",
         "properties": {
@@ -791,6 +1023,10 @@ TOOL = {
             "description": {
                 "type": "STRING",
                 "description": "Element description for screen_find/screen_click"
+            },
+            "expected_window": {
+                "type": "STRING",
+                "description": "Optional title fragment the active window must contain before type/smart_type/screen_click send input; if a different window is focused, the action is refused."
             },
             "type": {
                 "type": "STRING",
