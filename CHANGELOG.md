@@ -1,5 +1,14 @@
 # ORI Changelog
 
+## Unreleased
+
+- Harden AI screen grounding (`screen_find`/`screen_click`): normalized 0–1000 coordinates are mapped to screen pixels locally and strictly bounds-checked (invalid or out-of-screen replies never click), the grounding image is downscaled to ≤1280px JPEG instead of a full-screen PNG, and grounding latency is logged.
+- `screen_click` now verifies its result with a pre/post visual-change check and reports verified vs unverified instead of claiming success from the click alone; it also honours cancellation before clicking.
+- Add an optional `expected_window` guard to type/smart_type/screen_click that refuses input when a different window is verifiably in the foreground.
+- Request per-monitor Windows DPI awareness at startup so screenshot and click coordinates agree at display scaling above 100%.
+- Log elapsed milliseconds for every tool call in `main.py` for latency profiling.
+- Add `scripts/desktop_benchmark.py`, a dry-run-safe baseline harness (screenshot, verified focus, type-and-readback, grounding probe) that records pass/fail/unavailable with timings to JSON, plus `docs/SKYLIKE_DESKTOP_AGENT_PLAN.md` with the observe→ground→act→verify gap analysis and prioritized roadmap.
+
 ## 3.6.4 (14 November 2026)
 
 - Show real installer download progress in Settings using downloaded bytes and the server-reported total size.

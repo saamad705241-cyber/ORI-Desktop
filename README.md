@@ -18,6 +18,7 @@ Get your AI connection key from the provider's official setup page. ORI stores i
 - Gemini Live voice conversation with microphone/speaker audio and 64-band spectrum.
 - Voice barge-in: WebRTC VAD plus adaptive echo rejection can interrupt ORI while it is speaking. During long desktop actions, sustained speech can request cancellation.
 - Cancellable, chunked text entry. Large typing actions check for cancellation between batches.
+- AI screen grounding (`screen_find`/`screen_click`) with normalized, bounds-checked coordinates, a downscaled grounding image, a cancellation check before clicking, and a post-click visual-change check that reports verified vs unverified honestly. An optional `expected_window` guard refuses input when a different window is verifiably focused, and Windows DPI awareness is requested before the UI starts so clicks land at 125%/150% scaling. See `docs/SKYLIKE_DESKTOP_AGENT_PLAN.md`.
 - Dynamic tool/action registry; Gemini chooses tools from the capabilities installed in the runtime rather than a hard-coded command phrase list.
 - Single-frame desktop/camera analysis and explicit continuous screen watch at up to 1 frame per second while requested.
 - Live access indicators for microphone, speaker, screen, keyboard, mouse, browser, files, camera, network and system operations.

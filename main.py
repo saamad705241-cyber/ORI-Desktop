@@ -1291,6 +1291,7 @@ class JarvisLive:
         args = dict(fc.args or {})
 
         print(f"[ORI] 🔧 {name}  {args}")
+        _tool_t0 = time.monotonic()  # latency profiling: every tool is timed
         access = self._tool_access_indicators(name, args)
         for indicator in access:
             self.ui.set_access_indicator(indicator, True)
@@ -1479,7 +1480,7 @@ class JarvisLive:
         for indicator in access:
             self.ui.set_access_indicator(indicator, False)
         self.ui.set_state("THINKING")
-        print(f"[ORI] 📤 {name} → {str(result)[:80]}")
+        print(f"[ORI] 📤 {name} ({(time.monotonic() - _tool_t0) * 1000:.0f} ms) → {str(result)[:80]}")
 
         # A tool that declared itself NON_BLOCKING also says when its answer may
         # re-enter the conversation. Without this the model finishes whatever it
